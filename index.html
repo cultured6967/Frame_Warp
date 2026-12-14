@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Frame Warp — Depth Reprojection &amp; Asynchronous Timewarp Demo</title>
+  <link rel="stylesheet" href="styles.css?v=4" />
+</head>
+<body>
+  <div id="viewport-root">
+    <canvas id="gl-canvas"></canvas>
+
+    <!-- Draggable Split-Screen Wiper Overlay -->
+    <div id="split-overlay" class="hidden" aria-hidden="true">
+      <div id="split-badge-left" class="split-badge">RAW VOIDS</div>
+      <div id="split-badge-right" class="split-badge">INPAINTED</div>
+      <div id="split-line" role="slider" aria-label="Split-screen wipe divider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
+        <div id="split-handle" title="Drag to compare Left vs. Right">
+          <span class="chevron">&#9664;</span>
+          <span class="bar"></span>
+          <span class="chevron">&#9654;</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Telemetry HUD (Top Left) -->
+    <aside id="telemetry-hud" class="glass-panel">
+      <div class="hud-header">
+        <div class="brand-dot" id="base-capture-dot" title="Pulses on each Base Render capture"></div>
+        <div class="hud-title-wrap">
+          <h1 class="hud-title">FRAME WARP</h1>
+          <div class="hud-subtitle">Depth Reprojection &amp; Disocclusion Lab</div>
+        </div>
+        <button id="btn-hud-collapse" class="icon-btn" type="button" title="Minimize / expand telemetry stats" aria-label="Toggle telemetry panel">&minus;</button>
+      </div>
+
+      <div class="telemetry-grid">
+        <div class="metric">
+          <span class="metric-label">FPS</span>
+          <span class="metric-value cyan" id="val-fps">60.0</span>
+        </div>
+        <div class="metric" title="Measured time from sampling latest input through Frame Warp, Inpainting, and Composite">
+          <span class="metric-label">Warp + Inpaint</span>
+          <span class="metric-value amber" id="val-warp-time">0.0 ms</span>
+        </div>
+        <div class="metric" title="Simulated pipeline delay (Base Render frame time + Engine Pipeline Latency)">
+          <span class="metric-label">Sim. Latency</span>
+          <span class="metric-value" id="val-latency">90 ms</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Prediction Offset</span>
+          <span class="metric-value" id="val-pred-offset">0 ms (OFF)</span>
+        </div>
+      </div>
+
+      <div class="disocclusion-block">
+        <div class="disocclusion-header">
+          <span class="metric-label">Disoccluded Screen Pixels</span>
+          <span class="metric-value magenta" id="val-disoccluded">0.0%</span>
+        </div>
+        <div class="meter-track">
+          <div class="meter-fill" id="disocclusion-bar"></div>
+        </div>
+        <div class="disocclusion-compare hidden" id="disocclusion-compare">
+          <span>Unpred: <strong id="val-disoccluded-unpred">0.0%</strong></span>
+          <span>Pred: <strong id="val-disoccluded-pred">0.0%</strong></span>
+        </div>
+      </div>
+
+      <div class="shoot-stats" id="shoot-stats">
+        <div class="shoot-stat-item">
+          <span class="metric-label">Hits</span>
+          <span class="shoot-val emerald" id="val-hits">0 / 0</span>
+        </div>
+        <div class="shoot-stat-item">
+          <span class="metric-label">Accuracy</span>
+          <span class="shoot-val cyan" id="val-accuracy">&mdash;</span>
+        </div>
+        <button type="button" class="mini-reset-btn" id="btn-reset-score" title="Reset hit counter">Reset</button>
+      </div>
+
+      <div class="hud-status-row">
+        <span class="status-pill" id="pill-camera-mode">Auto-Sweep Active</span>
+        <span class="status-pill subtle" id="pill-renderer">WebGL2</span>
+      </div>
+    </aside>
+
+    <!-- Floating Control Panel (Top Right) -->
+    <aside id="control-panel" class="glass-panel">
+      <div class="panel-header">
+        <span class="panel-title">Reprojection Controls</span>
+        <button id="btn-collapse" class="icon-btn" type="button" title="Collapse / expand controls" aria-label="Toggle controls panel">&minus;</button>
+      </div>
+
+      <div id="panel-body">
+        <!-- View Mode -->
+        <section class="control-section">
+          <div class="section-header-row">
+            <div class="section-label">View Mode</div>
+            <label class="mini-check advanced-toggle" title="Show advanced prediction, motion vector, inpainting, and target controls">
+              <input type="checkbox" id="check-advanced" />
+              <span>Advanced</span>
+            </label>
+          </div>
+          <div class="segmented" role="group" aria-label="View Mode">
+            <button type="button" class="seg-btn active" data-view="full" id="btn-view-full">Full View</button>
+            <button type="button" class="seg-btn" data-view="split" id="btn-view-split">Split Wipe</button>
+            <button type="button" class="seg-btn" data-view="depth" id="btn-view-depth">Depth View</button>
+          </div>
+        </section>
+
+        <!-- Split-Screen Comparison Selectors -->
+        <section class="control-section hidden" id="section-split-config">
+          <div class="section-label">Split-Screen Comparison</div>
+          <div class="split-select-row">
+            <label class="select-wrap">
+              <span>Left</span>
+              <select id="select-split-left">
+                <option value="0" selected>Raw Voids (No Pred)</option>
+                <option value="1">Inpainted (No Pred)</option>
+                <option value="2">Predictive (Raw Voids)</option>
+                <option value="3">Predictive + Inpainted</option>
+                <option value="6">Raw Delayed (No Warp)</option>
+                <option value="4">Ground Truth (0ms)</option>
+                <option value="5">Depth Buffer (Linear)</option>
+              </select>
+            </label>
+            <label class="select-wrap">
+              <span>Right</span>
+              <select id="select-split-right">
+                <option value="0">Raw Voids (No Pred)</option>
+                <option value="1">Inpainted (No Pred)</option>
+                <option value="2">Predictive (Raw Voids)</option>
+                <option value="3">Predictive + Inpainted</option>
+                <option value="6" selected>Raw Delayed (No Warp)</option>
+                <option value="4">Ground Truth (0ms)</option>
+                <option value="5">Depth Buffer (Linear)</option>
+              </select>
+            </label>
+          </div>
+          <div class="preset-row">
+            <button type="button" class="preset-btn" data-left="6" data-right="0">No Warp vs Warped</button>
+            <button type="button" class="preset-btn" data-left="0" data-right="1">Voids vs Inpaint</button>
+            <button type="button" class="preset-btn" data-left="0" data-right="2">Raw vs Predictive</button>
+            <button type="button" class="preset-btn" data-left="1" data-right="4">Inpaint vs Truth</button>
+          </div>
+        </section>
+
+        <!-- Dual-Rate Latency & Predictive Input -->
+        <section class="control-section">
+          <div class="toggle-row" id="row-framewarp">
+            <div class="toggle-meta">
+              <span class="toggle-name">Frame Warp (Reprojection)</span>
+              <span class="toggle-desc" id="desc-framewarp">ON &middot; Instant 60+ FPS warp</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-framewarp" checked />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row advanced-only">
+            <div class="toggle-meta">
+              <span class="toggle-name">Motion Vectors</span>
+              <span class="toggle-desc" id="desc-motionvec">OFF &middot; Camera-only depth reprojection</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-motionvec" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="slider-header compact">
+            <label for="slider-fps-cap">Base Render FPS</label>
+            <div class="horizon-right">
+              <label class="mini-check" title="Match detected Display Refresh Rate (VSync Max)">
+                <input type="checkbox" id="check-match-hz" checked />
+                <span>Display Hz</span>
+              </label>
+              <span class="slider-val" id="label-fps-cap">60 FPS</span>
+            </div>
+          </div>
+          <input type="range" id="slider-fps-cap" min="10" max="60" step="1" value="60" />
+          <div class="slider-ticks">
+            <span>10 FPS</span>
+            <span id="tick-fps-mid">35 FPS</span>
+            <span id="tick-fps-max">60 Hz (Max)</span>
+          </div>
+
+          <div class="slider-header">
+            <label for="slider-latency">Engine Pipeline Latency</label>
+            <span class="slider-val" id="label-latency">51 ms</span>
+          </div>
+          <input type="range" id="slider-latency" min="0" max="200" step="1" value="51" />
+          <div class="slider-ticks">
+            <span>0 ms</span>
+            <span>90 ms</span>
+            <span>200 ms</span>
+          </div>
+
+          <div class="advanced-only">
+            <div class="toggle-row" id="row-predictive">
+              <div class="toggle-meta">
+                <span class="toggle-name">Predictive Input (Camera)</span>
+                <span class="toggle-desc" id="desc-predictive">OFF &middot; Delayed base pose</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-predictive" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="toggle-row" id="row-overshoot-guard">
+              <div class="toggle-meta">
+                <span class="toggle-name">Overshoot Mitigation</span>
+                <span class="toggle-desc" id="desc-overshoot">ON &middot; Discard overshot stop/reversal frames</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-overshoot" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">Predictive Targets (Engine)</span>
+                <span class="toggle-desc" id="desc-pred-targets">OFF &middot; Delayed bot state in Base Render</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-pred-targets" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="slider-header compact">
+              <label for="slider-horizon">Prediction Horizon</label>
+              <div class="horizon-right">
+                <label class="mini-check" title="Automatically match Prediction Horizon to Base Latency">
+                  <input type="checkbox" id="check-match-latency" checked />
+                  <span>Sync</span>
+                </label>
+                <span class="slider-val" id="label-horizon">90 ms</span>
+              </div>
+            </div>
+            <input type="range" id="slider-horizon" min="0" max="300" step="0.1" value="67.7" />
+
+            <div class="section-label compact-top">Prediction Model</div>
+            <div class="segmented two-col" role="group" aria-label="Prediction Model">
+              <button type="button" class="seg-btn active" data-pred-model="velocity" id="btn-pred-vel">Velocity (1st)</button>
+              <button type="button" class="seg-btn" data-pred-model="acceleration" id="btn-pred-accel">Vel + Accel (2nd)</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Disocclusion Inpainting & Quality -->
+        <section class="control-section" id="section-inpaint">
+          <div class="toggle-row" id="row-inpainting">
+            <div class="toggle-meta">
+              <span class="toggle-name">Heuristic Inpainting</span>
+              <span class="toggle-desc" id="desc-inpainting">OFF &middot; Magenta checkerboard voids</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-inpainting" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="advanced-only">
+            <div class="slider-header compact">
+              <label for="slider-sharpness">Inpaint Sharpness</label>
+              <span class="slider-val" id="label-sharpness">100%</span>
+            </div>
+            <input type="range" id="slider-sharpness" min="0" max="100" step="1" value="100" />
+            <div class="slider-ticks">
+              <span>0% (Smooth)</span>
+              <span>50%</span>
+              <span>100% (Sharp)</span>
+            </div>
+
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">Edge Dithering</span>
+                <span class="toggle-desc" id="desc-dither">ON &middot; Stippled seam blend (Reflex 2 style)</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-dither" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="slider-header compact">
+              <label for="slider-dither-band">Dither Band Width</label>
+              <span class="slider-val" id="label-dither-band">28 px</span>
+            </div>
+            <input type="range" id="slider-dither-band" min="4" max="64" step="1" value="28" />
+
+            <div class="section-label compact-top">Inpaint Fill Mode</div>
+            <div class="segmented" role="group" aria-label="Inpaint Fill Mode">
+              <button type="button" class="seg-btn" data-clone-mode="translate" id="btn-clone-translate">Translate</button>
+              <button type="button" class="seg-btn" data-clone-mode="mirror" id="btn-clone-mirror">Mirror</button>
+              <button type="button" class="seg-btn active" data-clone-mode="lastframe" id="btn-clone-lastframe">Last Frame</button>
+            </div>
+
+            <div class="slider-header compact">
+              <label for="slider-overscan" title="Render extra off-screen FOV margin in Base Render to eliminate viewport-edge voids">Base Overscan</label>
+              <span class="slider-val" id="label-overscan">0% (Off)</span>
+            </div>
+            <input type="range" id="slider-overscan" min="0" max="50" step="5" value="0" />
+            <div class="slider-ticks">
+              <span>0%</span>
+              <span>25%</span>
+              <span>50%</span>
+            </div>
+
+            <div class="section-label compact-top">Warp Mesh Quality</div>
+            <div class="segmented" role="group" aria-label="Warp Mesh Quality">
+              <button type="button" class="seg-btn" data-warp-quality="fast" id="btn-quality-fast">Fast</button>
+              <button type="button" class="seg-btn active" data-warp-quality="high" id="btn-quality-high">High</button>
+              <button type="button" class="seg-btn" data-warp-quality="ultra" id="btn-quality-ultra">Ultra</button>
+            </div>
+
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">Anti-Aliasing (FXAA)</span>
+                <span class="toggle-desc" id="desc-antialias">ON &middot; FXAA 3.11 edge smoothing</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-antialias" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <!-- Camera & Aim Training Controls -->
+        <section class="control-section">
+          <div class="advanced-only">
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">Auto-Sweep Camera</span>
+                <span class="toggle-desc">Sinusoidal parallax pan &amp; orbit</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-autosweep" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">Moving Targets</span>
+                <span class="toggle-desc">Gliding 3D bullseyes for aim tracking</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-targets" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="slider-header compact">
+              <label for="slider-target-scale">Target Scale</label>
+              <span class="slider-val" id="label-target-scale">100%</span>
+            </div>
+            <input type="range" id="slider-target-scale" min="35" max="100" step="5" value="100" />
+
+            <div class="slider-header compact">
+              <label for="slider-target-speed">Target Speed</label>
+              <span class="slider-val" id="label-target-speed">1.0&times;</span>
+            </div>
+            <input type="range" id="slider-target-speed" min="0.2" max="2.5" step="0.1" value="1.0" />
+
+            <div class="section-label compact-top">Target Movement</div>
+            <div class="check-pill-row" role="group" aria-label="Target Movement Options">
+              <label class="check-pill" title="Spin targets like a coin (Y-axis)">
+                <input type="checkbox" id="check-target-spin" checked />
+                <span>Spin</span>
+              </label>
+              <label class="check-pill" title="Allow targets to move forward and backward in 3D">
+                <input type="checkbox" id="check-target-3d" />
+                <span>3D</span>
+              </label>
+              <label class="check-pill" title="Unpredictable random target steering">
+                <input type="checkbox" id="check-target-random" checked />
+                <span>Random</span>
+              </label>
+            </div>
+
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">Rotating Objects</span>
+                <span class="toggle-desc" id="desc-rotating-obj">ON &middot; Sculptures rotate (motion vectors active)</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-rotating-obj" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">Crosshair</span>
+                <span class="toggle-desc">Center aim reticle (highlights on target)</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-crosshair" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">FPS Weapon</span>
+                <span class="toggle-desc">First-person gun viewmodel &amp; recoil</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-weapon" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <button type="button" class="action-btn" id="btn-pointer-lock">FPS Mode (MMB)</button>
+            <button type="button" class="action-btn secondary" id="btn-reset-cam">Reset View (R)</button>
+          </div>
+
+          <div class="help-strip advanced-only">
+            <span><strong>MMB</strong> FPS Mode</span>
+            <span><strong>LMB</strong> Shoot</span>
+            <span><strong>F</strong> Warp</span>
+            <span><strong>P</strong> Pred</span>
+            <span><strong>V</strong> 1st/2nd</span>
+            <span><strong>I</strong> Inpaint</span>
+            <span><strong>M</strong> Targets</span>
+            <span><strong>X</strong> Crosshair</span>
+            <span><strong>G</strong> Gun</span>
+          </div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- Active FPS Mode Top-Center Pill -->
+    <div id="fps-banner" class="hidden" aria-live="polite">
+      <span class="fps-dot"></span>
+      <span><strong>FPS MODE</strong> &middot; Left-Click Shoot &middot; Middle-Click or ESC to Exit</span>
+    </div>
+
+    <!-- Tactical Aim Crosshair & Hitmarker Overlay -->
+    <div id="crosshair" aria-hidden="true">
+      <svg viewBox="0 0 44 44" width="44" height="44">
+        <circle class="ch-lock-ring" cx="22" cy="22" r="14" />
+        <line class="ch-tick" x1="22" y1="5"  x2="22" y2="15" />
+        <line class="ch-tick" x1="22" y1="29" x2="22" y2="39" />
+        <line class="ch-tick" x1="5"  y1="22" x2="15" y2="22" />
+        <line class="ch-tick" x1="29" y1="22" x2="39" y2="22" />
+        <line class="ch-hit" x1="12" y1="12" x2="17" y2="17" />
+        <line class="ch-hit" x1="32" y1="12" x2="27" y2="17" />
+        <line class="ch-hit" x1="12" y1="32" x2="17" y2="27" />
+        <line class="ch-hit" x1="32" y1="32" x2="27" y2="27" />
+        <circle class="ch-dot" cx="22" cy="22" r="2.1" />
+      </svg>
+      <div id="hit-callout" class="hidden">HIT</div>
+    </div>
+  </div>
+
+  <script src="vendor/three.min.js"></script>
+  <script src="js/shaders.js?v=2"></script>
+  <script src="js/scene.js?v=2"></script>
+  <script src="js/cameraController.js?v=2"></script>
+  <script src="js/pipeline.js?v=2"></script>
+  <script src="js/main.js?v=4"></script>
+</body>
+</html>

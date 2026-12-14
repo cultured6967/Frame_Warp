@@ -1,0 +1,1277 @@
+(function () {
+  'use strict';
+
+  window.FrameWarp = window.FrameWarp || {};
+
+  var MODES = window.FrameWarp.MODES;
+  var Shaders = window.FrameWarp.Shaders;
+
+  function createWarpGridGeometry(gridW, gridH) {
+    var quadCount = gridW * gridH;
+    var vertexCount = quadCount * 6;
+
+    var positions = new Float32Array(vertexCount * 3);
+    var otherUvs = new Float32Array(vertexCount * 4);
+
+    var pIdx = 0;
+    var oIdx = 0;
+
+    for (var iy = 0; iy < gridH; iy++) {
+      var v0 = iy / gridH;
+      var v1 = (iy + 1) / gridH;
+      for (var ix = 0; ix < gridW; ix++) {
+        var u0 = ix / gridW;
+        var u1 = (ix + 1) / gridW;
+
+        // Triangle 1 (CCW): (u0,v0) -> (u1,v0) -> (u1,v1)
+        // Vertex 0
+        positions[pIdx++] = u0; positions[pIdx++] = v0; positions[pIdx++] = 0;
+        otherUvs[oIdx++] = u1; otherUvs[oIdx++] = v0; otherUvs[oIdx++] = u1; otherUvs[oIdx++] = v1;
+        // Vertex 1
+        positions[pIdx++] = u1; positions[pIdx++] = v0; positions[pIdx++] = 0;
+        otherUvs[oIdx++] = u1; otherUvs[oIdx++] = v1; otherUvs[oIdx++] = u0; otherUvs[oIdx++] = v0;
+        // Vertex 2
+        positions[pIdx++] = u1; positions[pIdx++] = v1; positions[pIdx++] = 0;
+        otherUvs[oIdx++] = u0; otherUvs[oIdx++] = v0; otherUvs[oIdx++] = u1; otherUvs[oIdx++] = v0;
+
+        // Triangle 2 (CCW): (u0,v0) -> (u1,v1) -> (u0,v1)
+        // Vertex 3
+        positions[pIdx++] = u0; positions[pIdx++] = v0; positions[pIdx++] = 0;
+        otherUvs[oIdx++] = u1; otherUvs[oIdx++] = v1; otherUvs[oIdx++] = u0; otherUvs[oIdx++] = v1;
+        // Vertex 4
+        positions[pIdx++] = u1; positions[pIdx++] = v1; positions[pIdx++] = 0;
+        otherUvs[oIdx++] = u0; otherUvs[oIdx++] = v1; otherUvs[oIdx++] = u0; otherUvs[oIdx++] = v0;
+        // Vertex 5
+        positions[pIdx++] = u0; positions[pIdx++] = v1; positions[pIdx++] = 0;
+        otherUvs[oIdx++] = u0; otherUvs[oIdx++] = v0; otherUvs[oIdx++] = u1; otherUvs[oIdx++] = v1;
+      }
+    }
+
+    var geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geom.setAttribute('aOtherUvs', new THREE.BufferAttribute(otherUvs, 4));
+    return geom;
+  }
+
+  function createFullscreenQuadGeometry() {
+    var geom = new THREE.BufferGeometry();
+    var verts = new Float32Array([
+      -1, -1, 0,
+       1, -1, 0,
+       1,  1, 0,
+      -1, -1, 0,
+       1,  1, 0,
+      -1,  1, 0
+    ]);
+    var uvs = new Float32Array([
+      0, 0,
+      1, 0,
+      1, 1,
+      0, 0,
+      1, 1,
+      0, 1
+    ]);
+    geom.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+    geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    return geom;
+  }
+
+  function createReprojectionPipeline(renderer, sceneBundle, cameraController) {
+    var worldScene = sceneBundle.scene || sceneBundle;
+    var NEAR = 0.15;
+    var FAR = 55.0;
+    var FOV = 68;
+
+    var isWebGL2 = renderer.capabilities.isWebGL2;
+    var canHalfFloat = isWebGL2 && !!(
+      renderer.extensions.get('EXT_color_buffer_float') ||
+      renderer.extensions.get('EXT_color_buffer_half_float')
+    );
+    var colorBufferType = canHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
+    var depthTexType = isWebGL2 ? THREE.FloatType : THREE.UnsignedIntType;
+
+    // Cameras
+    var displayCamera = new THREE.PerspectiveCamera(FOV, 16 / 9, NEAR, FAR);
+    var baseCamera = new THREE.PerspectiveCamera(FOV, 16 / 9, NEAR, FAR);
+    var rawAimCamera = new THREE.PerspectiveCamera(FOV, 16 / 9, NEAR, FAR);
+    var weaponCamera = new THREE.PerspectiveCamera(FOV, 16 / 9, 0.08, 5.0);
+    var quadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+    // Dual-slot branch states (current slot + previous temporal-history slot for zero-copy Reflex-2 history)
+    function createSlotState() {
+      return {
+        invProj: new THREE.Matrix4(),
+        matrixWorld: new THREE.Matrix4(),
+        viewMatrix: new THREE.Matrix4(),
+        viewProj: new THREE.Matrix4(),
+        posePos: new THREE.Vector3(),
+        poseYaw: 0,
+        posePitch: 0,
+        capturedAtMs: 0,
+        simClock: 0,
+        objectClock: 0,
+        effectiveTargetClock: 0,
+        predHorizonSec: 0,
+        predModel: 'velocity',
+        targetsPredicted: false,
+        valid: false
+      };
+    }
+    var unpredBranch = { slots: [createSlotState(), createSlotState()], curIdx: 0 };
+    var predBranch = { slots: [createSlotState(), createSlotState()], curIdx: 0 };
+
+    function getCurSlot(branch) { return branch.slots[branch.curIdx]; }
+    function getPrevSlot(branch) { return branch.slots[1 - branch.curIdx]; }
+
+    function computePoseDistance(posA, yawA, pitchA, posB, yawB, pitchB) {
+      var dx = posA.x - posB.x;
+      var dy = posA.y - posB.y;
+      var dz = posA.z - posB.z;
+      var linDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+      var dYaw = yawA - yawB;
+      while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+      while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+      var dPitch = pitchA - pitchB;
+      var angDist = Math.sqrt(dYaw * dYaw + dPitch * dPitch);
+
+      // Weight 1 rad of angular discrepancy roughly equal to ~2.2 m of translation in warp error
+      return linDist + angDist * 2.2;
+    }
+
+    var forcePredRefresh = false;
+
+    var targetViewProj = new THREE.Matrix4();
+
+    // Render targets (sized on resize())
+    var renderW = 1280;
+    var renderH = 720;
+    var baseW = 1280;
+    var baseH = 720;
+    var jfaW = 640;
+    var jfaH = 360;
+    var activeOverscanPct = 0;
+    var overscanScale = 1.0;
+    var targets = {};
+
+    function computeBaseFov(scale) {
+      var halfRad = (FOV * 0.5) * (Math.PI / 180.0);
+      return (2.0 * Math.atan(Math.tan(halfRad) * scale)) * (180.0 / Math.PI);
+    }
+
+    function computeBaseDimensions(w, h, scale) {
+      var maxDim = Math.min(2560, (renderer.capabilities && renderer.capabilities.maxTextureSize) || 2048);
+      var bw = Math.max(64, Math.round(w * scale));
+      var bh = Math.max(64, Math.round(h * scale));
+      if (bw > maxDim || bh > maxDim) {
+        var fit = maxDim / Math.max(bw, bh);
+        bw = Math.max(64, Math.round(bw * fit));
+        bh = Math.max(64, Math.round(bh * fit));
+      }
+      return { w: bw, h: bh };
+    }
+
+    // Optional WebGL2 GPU timer query for measuring real GPU Frame Warp + Inpainting execution time
+    var glCtx = renderer.getContext();
+    var timerExt = (isWebGL2 && glCtx) ? glCtx.getExtension('EXT_disjoint_timer_query_webgl2') : null;
+    var pendingGpuQueries = [];
+    var hasValidGpuTimer = false;
+    var gpuWarpMsEma = 0;
+    var cpuWarpMsEma = 0;
+
+    function pollGpuTimerQueries() {
+      if (!timerExt || pendingGpuQueries.length === 0) return;
+      var disjoint = glCtx.getParameter(timerExt.GPU_DISJOINT_EXT);
+      while (pendingGpuQueries.length > 0) {
+        var q = pendingGpuQueries[0];
+        var available = glCtx.getQueryParameter(q, glCtx.QUERY_RESULT_AVAILABLE);
+        if (!available) break;
+        pendingGpuQueries.shift();
+        if (!disjoint) {
+          var ns = glCtx.getQueryParameter(q, glCtx.QUERY_RESULT);
+          if (typeof ns === 'number' && ns >= 0 && ns < 5e8) {
+            var ms = ns * 1e-6;
+            gpuWarpMsEma = hasValidGpuTimer ? (gpuWarpMsEma * 0.82 + ms * 0.18) : ms;
+            hasValidGpuTimer = true;
+          }
+        }
+        glCtx.deleteQuery(q);
+      }
+    }
+
+    function createBaseTarget(w, h) {
+      var depthTex = new THREE.DepthTexture(w, h, depthTexType);
+      depthTex.format = THREE.DepthFormat;
+      depthTex.minFilter = THREE.NearestFilter;
+      depthTex.magFilter = THREE.NearestFilter;
+      depthTex.generateMipmaps = false;
+
+      return new THREE.WebGLRenderTarget(w, h, {
+        type: colorBufferType,
+        format: THREE.RGBAFormat,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: true,
+        stencilBuffer: false,
+        depthTexture: depthTex
+      });
+    }
+
+    function createNearestTarget(w, h, withDepth) {
+      return new THREE.WebGLRenderTarget(w, h, {
+        type: colorBufferType,
+        format: THREE.RGBAFormat,
+        minFilter: THREE.NearestFilter,
+        magFilter: THREE.NearestFilter,
+        depthBuffer: !!withDepth,
+        stencilBuffer: false
+      });
+    }
+
+    function disposeTargets() {
+      var keys = Object.keys(targets);
+      for (var i = 0; i < keys.length; i++) {
+        var t = targets[keys[i]];
+        if (t) {
+          if (t.depthTexture) t.depthTexture.dispose();
+          t.dispose();
+        }
+      }
+      targets = {};
+    }
+
+    function allocateBaseTargets() {
+      var baseKeys = ['baseUnpred0', 'baseUnpred1', 'velUnpred0', 'velUnpred1', 'basePred0', 'basePred1', 'velPred0', 'velPred1'];
+      for (var i = 0; i < baseKeys.length; i++) {
+        var t = targets[baseKeys[i]];
+        if (t) {
+          if (t.depthTexture) t.depthTexture.dispose();
+          t.dispose();
+        }
+      }
+
+      var dims = computeBaseDimensions(renderW, renderH, overscanScale);
+      baseW = dims.w;
+      baseH = dims.h;
+
+      targets.baseUnpred0 = createBaseTarget(baseW, baseH);
+      targets.baseUnpred1 = createBaseTarget(baseW, baseH);
+      targets.velUnpred0 = createNearestTarget(baseW, baseH, true);
+      targets.velUnpred1 = createNearestTarget(baseW, baseH, true);
+
+      targets.basePred0 = createBaseTarget(baseW, baseH);
+      targets.basePred1 = createBaseTarget(baseW, baseH);
+      targets.velPred0 = createNearestTarget(baseW, baseH, true);
+      targets.velPred1 = createNearestTarget(baseW, baseH, true);
+
+      unpredBranch.slots[0].colorTarget = targets.baseUnpred0;
+      unpredBranch.slots[0].velTarget = targets.velUnpred0;
+      unpredBranch.slots[1].colorTarget = targets.baseUnpred1;
+      unpredBranch.slots[1].velTarget = targets.velUnpred1;
+
+      predBranch.slots[0].colorTarget = targets.basePred0;
+      predBranch.slots[0].velTarget = targets.velPred0;
+      predBranch.slots[1].colorTarget = targets.basePred1;
+      predBranch.slots[1].velTarget = targets.velPred1;
+
+      unpredBranch.slots[0].valid = false;
+      unpredBranch.slots[1].valid = false;
+      predBranch.slots[0].valid = false;
+      predBranch.slots[1].valid = false;
+
+      baseCamera.fov = computeBaseFov(overscanScale);
+      baseCamera.updateProjectionMatrix();
+      if (warpMat) {
+        warpMat.uniforms.uBaseResolution.value.set(baseW, baseH);
+      }
+    }
+
+    function allocateTargets(w, h) {
+      disposeTargets();
+      renderW = Math.max(64, Math.floor(w));
+      renderH = Math.max(64, Math.floor(h));
+      jfaW = Math.max(64, Math.floor(renderW * 0.5));
+      jfaH = Math.max(64, Math.floor(renderH * 0.5));
+
+      allocateBaseTargets();
+
+      targets.warpedUnpred = createNearestTarget(renderW, renderH, true);
+      targets.warpedPred = createNearestTarget(renderW, renderH, true);
+      targets.inpaintUnpred = createNearestTarget(renderW, renderH, false);
+      targets.inpaintPred = createNearestTarget(renderW, renderH, false);
+      targets.inpaintScratch = createNearestTarget(renderW, renderH, false);
+      targets.jfaPing = createNearestTarget(jfaW, jfaH, false);
+      targets.jfaPong = createNearestTarget(jfaW, jfaH, false);
+      targets.groundTruth = new THREE.WebGLRenderTarget(renderW, renderH, {
+        type: colorBufferType,
+        format: THREE.RGBAFormat,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: true,
+        stencilBuffer: false
+      });
+      targets.weaponOverlay = createNearestTarget(renderW, renderH, true);
+      // Linear-filtered sRGB + Luma target for post-process FXAA 3.11
+      targets.aaComposite = new THREE.WebGLRenderTarget(renderW, renderH, {
+        type: THREE.UnsignedByteType,
+        format: THREE.RGBAFormat,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: false,
+        stencilBuffer: false
+      });
+    }
+
+    function setOverscan(pct) {
+      var clamped = Math.max(0, Math.min(50, Math.round(pct || 0)));
+      if (clamped === activeOverscanPct) return;
+      activeOverscanPct = clamped;
+      overscanScale = 1.0 + activeOverscanPct * 0.01;
+      allocateBaseTargets();
+      forceBaseCapture();
+    }
+
+    // Tiny GPU coverage reduction target (64x36 * 16 taps = 36,864 samples)
+    var COV_W = 64;
+    var COV_H = 36;
+    var coverageTarget = new THREE.WebGLRenderTarget(COV_W, COV_H, {
+      type: THREE.UnsignedByteType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      depthBuffer: false,
+      stencilBuffer: false
+    });
+    var coverageBuffer = new Uint8Array(COV_W * COV_H * 4);
+
+    // --- Pass 1: Frame Warp Screen-Space Grid Scene ---
+    var WARP_QUALITY_PRESETS = {
+      fast:  { w: 208, h: 130, tear: 0.15 },
+      high:  { w: 384, h: 240, tear: 0.115 },
+      ultra: { w: 512, h: 320, tear: 0.095 }
+    };
+    var activeWarpQuality = 'high';
+    var activeTearThreshold = WARP_QUALITY_PRESETS.high.tear;
+
+    var warpScene = new THREE.Scene();
+    var warpGridGeom = createWarpGridGeometry(WARP_QUALITY_PRESETS.high.w, WARP_QUALITY_PRESETS.high.h);
+    var warpMat = new THREE.ShaderMaterial({
+      vertexShader: Shaders.FRAME_WARP_VERTEX,
+      fragmentShader: Shaders.FRAME_WARP_FRAGMENT,
+      uniforms: {
+        uBaseColor: { value: null },
+        uBaseDepth: { value: null },
+        uBaseVelocity: { value: null },
+        uBaseInvProjection: { value: new THREE.Matrix4() },
+        uBaseMatrixWorld: { value: new THREE.Matrix4() },
+        uTargetView: { value: new THREE.Matrix4() },
+        uTargetViewProjection: { value: new THREE.Matrix4() },
+        uGridStep: { value: new THREE.Vector2(1 / WARP_QUALITY_PRESETS.high.w, 1 / WARP_QUALITY_PRESETS.high.h) },
+        uBaseResolution: { value: new THREE.Vector2(renderW, renderH) },
+        uNear: { value: NEAR },
+        uFar: { value: FAR },
+        uTearThreshold: { value: activeTearThreshold },
+        uUseMotionVectors: { value: 1.0 },
+        uMotionElapsedSec: { value: 0.0 },
+        uObjectMotionElapsedSec: { value: 0.0 },
+        uBridgePass: { value: 0 }
+      },
+      depthTest: true,
+      depthWrite: true,
+      side: THREE.FrontSide
+    });
+    var warpMesh = new THREE.Mesh(warpGridGeom, warpMat);
+    warpMesh.frustumCulled = false;
+    warpScene.add(warpMesh);
+
+    function setWarpQuality(quality) {
+      var preset = WARP_QUALITY_PRESETS[quality] || WARP_QUALITY_PRESETS.high;
+      if (quality === activeWarpQuality && warpGridGeom) return;
+      activeWarpQuality = quality;
+      activeTearThreshold = preset.tear;
+      var newGeom = createWarpGridGeometry(preset.w, preset.h);
+      warpMesh.geometry = newGeom;
+      if (warpGridGeom) warpGridGeom.dispose();
+      warpGridGeom = newGeom;
+      warpMat.uniforms.uGridStep.value.set(1 / preset.w, 1 / preset.h);
+      warpMat.uniforms.uTearThreshold.value = activeTearThreshold;
+    }
+
+    // Shared fullscreen quad geometry
+    var fsQuadGeom = createFullscreenQuadGeometry();
+
+    // --- Pass 2: Multi-Step Background-Biased Inpainting Scene ---
+    var inpaintScene = new THREE.Scene();
+    var inpaintMat = new THREE.ShaderMaterial({
+      vertexShader: Shaders.FULLSCREEN_VERTEX,
+      fragmentShader: Shaders.INPAINT_FRAGMENT,
+      uniforms: {
+        uOriginalWarped: { value: null },
+        uPrevPass: { value: null },
+        uTexelSize: { value: new THREE.Vector2(1 / renderW, 1 / renderH) },
+        uRadius: { value: 1.0 },
+        uPassMode: { value: 0 }
+      },
+      depthTest: false,
+      depthWrite: false
+    });
+    var inpaintMesh = new THREE.Mesh(fsQuadGeom, inpaintMat);
+    inpaintMesh.frustumCulled = false;
+    inpaintScene.add(inpaintMesh);
+
+    // 11 passes (odd count -> final pass lands directly in resultTarget with zero extra copy!)
+    // First 9 passes propagate background depth & color across wide fast-turn gaps;
+    // final 2 passes softly blend residual step boundaries strictly inside disoccluded pixels.
+    var INPAINT_SCHEDULE = [
+      { radius: 256.0, mode: 0 },
+      { radius: 160.0, mode: 0 },
+      { radius: 96.0,  mode: 0 },
+      { radius: 56.0,  mode: 0 },
+      { radius: 32.0,  mode: 0 },
+      { radius: 16.0,  mode: 0 },
+      { radius: 8.0,   mode: 0 },
+      { radius: 4.0,   mode: 0 },
+      { radius: 2.0,   mode: 0 },
+      { radius: 3.5,   mode: 1 },
+      { radius: 1.5,   mode: 1 }
+    ];
+
+    // --- Pass 2B: Sharp Mirror-Clone Jump-Flood Inpainting Scenes ---
+    var jfaSeedScene = new THREE.Scene();
+    var jfaSeedMat = new THREE.ShaderMaterial({
+      vertexShader: Shaders.FULLSCREEN_VERTEX,
+      fragmentShader: Shaders.JFA_SEED_FRAGMENT,
+      uniforms: {
+        uOriginalWarped: { value: null },
+        uPrevPass: { value: null },
+        uTexelSize: { value: new THREE.Vector2(1 / renderW, 1 / renderH) },
+        uAspect: { value: 16 / 9 },
+        uRadius: { value: 64.0 },
+        uIsInit: { value: 1 }
+      },
+      depthTest: false,
+      depthWrite: false
+    });
+    var jfaSeedMesh = new THREE.Mesh(fsQuadGeom, jfaSeedMat);
+    jfaSeedMesh.frustumCulled = false;
+    jfaSeedScene.add(jfaSeedMesh);
+
+    var jfaResolveScene = new THREE.Scene();
+    var jfaResolveMat = new THREE.ShaderMaterial({
+      vertexShader: Shaders.FULLSCREEN_VERTEX,
+      fragmentShader: Shaders.JFA_SHARP_RESOLVE_FRAGMENT,
+      uniforms: {
+        uOriginalWarped: { value: null },
+        uSeedMap: { value: null },
+        uPrevBaseColor: { value: null },
+        uPrevBaseDepth: { value: null },
+        uPrevBaseVelocity: { value: null },
+        uDisplayInvProjection: { value: new THREE.Matrix4() },
+        uDisplayMatrixWorld: { value: new THREE.Matrix4() },
+        uPrevBaseViewProj: { value: new THREE.Matrix4() },
+        uPrevBaseView: { value: new THREE.Matrix4() },
+        uTexelSize: { value: new THREE.Vector2(1 / renderW, 1 / renderH) },
+        uResolution: { value: new THREE.Vector2(renderW, renderH) },
+        uWarpShiftUv: { value: new THREE.Vector2(0, 0) },
+        uNear: { value: NEAR },
+        uFar: { value: FAR },
+        uSharpness: { value: 0.85 },
+        uEdgeDither: { value: 1.0 },
+        uDitherBandPx: { value: 28.0 },
+        uCloneMode: { value: 0.0 },
+        uUseTemporalHistory: { value: 0.0 },
+        uNoisePhase: { value: 0.0 }
+      },
+      depthTest: false,
+      depthWrite: false
+    });
+    var jfaResolveMesh = new THREE.Mesh(fsQuadGeom, jfaResolveMat);
+    jfaResolveMesh.frustumCulled = false;
+    jfaResolveScene.add(jfaResolveMesh);
+
+    // 7 half-res JFA seed steps (odd count -> ends in jfaPing; 320 half-res texels = 640 full-res px,
+    // full-screen reach at ~10x lower GPU cost) + 1 full-res resolve pass into resultTarget
+    var JFA_RADII = [320.0, 160.0, 80.0, 40.0, 20.0, 8.0, 2.0];
+
+    // --- Pass 2C: Simple Last-Frame Background Inpainting Scene ---
+    var simpleInpaintScene = new THREE.Scene();
+    var simpleInpaintMat = new THREE.ShaderMaterial({
+      vertexShader: Shaders.FULLSCREEN_VERTEX,
+      fragmentShader: Shaders.SIMPLE_LASTFRAME_INPAINT_FRAGMENT,
+      uniforms: {
+        uOriginalWarped: { value: null },
+        uBaseColor: { value: null },
+        uTexelSize: { value: new THREE.Vector2(1 / renderW, 1 / renderH) },
+        uResolution: { value: new THREE.Vector2(renderW, renderH) },
+        uOverscanScale: { value: 1.0 },
+        uSharpness: { value: 0.9 },
+        uEdgeDither: { value: 1.0 },
+        uDitherBandPx: { value: 28.0 },
+        uNoisePhase: { value: 0.0 }
+      },
+      depthTest: false,
+      depthWrite: false
+    });
+    var simpleInpaintMesh = new THREE.Mesh(fsQuadGeom, simpleInpaintMat);
+    simpleInpaintMesh.frustumCulled = false;
+    simpleInpaintScene.add(simpleInpaintMesh);
+
+    // --- Pass 3: Final Composite / Split-Screen Wiper Scene ---
+    var compositeScene = new THREE.Scene();
+    var compositeMat = new THREE.ShaderMaterial({
+      vertexShader: Shaders.FULLSCREEN_VERTEX,
+      fragmentShader: Shaders.COMPOSITE_FRAGMENT,
+      uniforms: {
+        uWarpedUnpred: { value: null },
+        uInpaintUnpred: { value: null },
+        uWarpedPred: { value: null },
+        uInpaintPred: { value: null },
+        uGroundTruth: { value: null },
+        uBaseRaw: { value: null },
+        uWeaponOverlay: { value: null },
+        uShowWeapon: { value: 1.0 },
+        uOverscanScale: { value: 1.0 },
+        uSplitEnabled: { value: 0.0 },
+        uSplitPos: { value: 0.5 },
+        uLeftMode: { value: MODES.RAW_VOIDS },
+        uRightMode: { value: MODES.INPAINTED },
+        uDepthUsePred: { value: 0 },
+        uResolution: { value: new THREE.Vector2(renderW, renderH) },
+        uNear: { value: NEAR },
+        uFar: { value: FAR }
+      },
+      depthTest: false,
+      depthWrite: false
+    });
+    var compositeMesh = new THREE.Mesh(fsQuadGeom, compositeMat);
+    compositeMesh.frustumCulled = false;
+    compositeScene.add(compositeMesh);
+
+    // --- Pass 3B: FXAA 3.11 Post-Process Anti-Aliasing Scene ---
+    var fxaaScene = new THREE.Scene();
+    var fxaaMat = new THREE.ShaderMaterial({
+      vertexShader: Shaders.FULLSCREEN_VERTEX,
+      fragmentShader: Shaders.FXAA_FRAGMENT,
+      uniforms: {
+        uInputTex: { value: null },
+        uTexelSize: { value: new THREE.Vector2(1 / renderW, 1 / renderH) },
+        uSplitEnabled: { value: 0.0 },
+        uSplitPos: { value: 0.5 }
+      },
+      depthTest: false,
+      depthWrite: false
+    });
+    var fxaaMesh = new THREE.Mesh(fsQuadGeom, fxaaMat);
+    fxaaMesh.frustumCulled = false;
+    fxaaScene.add(fxaaMesh);
+
+    // --- Pass 4: GPU Disocclusion Coverage Reduction Scene ---
+    var coverageScene = new THREE.Scene();
+    var coverageMat = new THREE.ShaderMaterial({
+      vertexShader: Shaders.FULLSCREEN_VERTEX,
+      fragmentShader: Shaders.COVERAGE_REDUCE_FRAGMENT,
+      uniforms: {
+        uWarpedUnpred: { value: null },
+        uWarpedPred: { value: null },
+        uCellSize: { value: new THREE.Vector2(1 / COV_W, 1 / COV_H) }
+      },
+      depthTest: false,
+      depthWrite: false
+    });
+    var coverageMesh = new THREE.Mesh(fsQuadGeom, coverageMat);
+    coverageMesh.frustumCulled = false;
+    coverageScene.add(coverageMesh);
+
+    // Pipeline state & telemetry
+    var lastBaseCaptureMs = -99999;
+    var baseCaptureTimes = [];
+    var displayFrameTimes = [];
+    var recentFrameDeltas = [];
+    var prevRenderNowMs = 0;
+    var frameCounter = 0;
+
+    var STANDARD_HZ = [24, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 160, 165, 180, 240, 300, 360];
+
+    function snapDisplayHz(rawHz) {
+      var clamped = Math.max(20, Math.min(360, rawHz));
+      for (var i = 0; i < STANDARD_HZ.length; i++) {
+        var std = STANDARD_HZ[i];
+        if (Math.abs(clamped - std) / std <= 0.065) {
+          return std;
+        }
+      }
+      return Math.round(clamped);
+    }
+
+    var telemetry = {
+      displayFps: 60,
+      detectedDisplayHz: 60,
+      baseFps: 60,
+      simulatedLatencyMs: 106.7,
+      engineLatencyMs: 90,
+      frameIntervalMs: 16.7,
+      predictionOffsetMs: 0,
+      disoccludedUnpredPct: 0,
+      disoccludedPredPct: 0,
+      activeDisoccludedPct: 0,
+      warpProcessMs: 0,
+      warpTimerSource: 'CPU',
+      baseCapturePulse: 0
+    };
+
+    function resize(cssWidth, cssHeight) {
+      var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      renderer.setPixelRatio(dpr);
+      renderer.setSize(cssWidth, cssHeight, false);
+
+      var w = Math.max(64, Math.floor(cssWidth * dpr));
+      var h = Math.max(64, Math.floor(cssHeight * dpr));
+
+      var aspect = Math.max(0.2, cssWidth / Math.max(1, cssHeight));
+      displayCamera.aspect = aspect;
+      displayCamera.updateProjectionMatrix();
+      baseCamera.aspect = aspect;
+      baseCamera.updateProjectionMatrix();
+      rawAimCamera.aspect = aspect;
+      rawAimCamera.updateProjectionMatrix();
+      weaponCamera.aspect = aspect;
+      weaponCamera.updateProjectionMatrix();
+
+      allocateTargets(w, h);
+      warpMat.uniforms.uBaseResolution.value.set(baseW, baseH);
+      compositeMat.uniforms.uResolution.value.set(w, h);
+      inpaintMat.uniforms.uTexelSize.value.set(1 / w, 1 / h);
+      jfaSeedMat.uniforms.uTexelSize.value.set(1 / jfaW, 1 / jfaH);
+      jfaSeedMat.uniforms.uAspect.value = aspect;
+      jfaResolveMat.uniforms.uTexelSize.value.set(1 / w, 1 / h);
+      jfaResolveMat.uniforms.uResolution.value.set(w, h);
+      simpleInpaintMat.uniforms.uTexelSize.value.set(1 / w, 1 / h);
+      simpleInpaintMat.uniforms.uResolution.value.set(w, h);
+      fxaaMat.uniforms.uTexelSize.value.set(1 / w, 1 / h);
+    }
+
+    function captureBaseBranch(branch, pose, nowMs, simClock, objectClockVal, renderMotionVectors, frameIntervalMs, targetMeta, showWeapon) {
+      // Promote current slot to previous temporal-history slot once enough time has elapsed (~45ms)
+      // or whenever Base FPS is capped below ~35 FPS so temporal history covers moving targets cleanly.
+      var curSlot = getCurSlot(branch);
+      var prevSlot = getPrevSlot(branch);
+      if (curSlot.valid && (!prevSlot.valid || frameIntervalMs >= 28 || (nowMs - prevSlot.capturedAtMs) >= 48)) {
+        branch.curIdx = 1 - branch.curIdx;
+        curSlot = getCurSlot(branch);
+      }
+
+      cameraController.applyPoseToCamera(baseCamera, pose);
+      baseCamera.updateMatrixWorld(true);
+
+      renderer.setRenderTarget(curSlot.colorTarget);
+      renderer.setClearColor(0x0c1320, 1.0);
+      renderer.clear(true, true, false);
+      renderer.render(worldScene, baseCamera);
+
+      if (renderMotionVectors && sceneBundle.renderVelocityPass) {
+        sceneBundle.renderVelocityPass(renderer, baseCamera, curSlot.velTarget);
+      }
+
+      curSlot.invProj.copy(baseCamera.projectionMatrixInverse);
+      curSlot.matrixWorld.copy(baseCamera.matrixWorld);
+      curSlot.viewMatrix.copy(baseCamera.matrixWorldInverse);
+      curSlot.viewProj.multiplyMatrices(baseCamera.projectionMatrix, baseCamera.matrixWorldInverse);
+      curSlot.posePos.copy(pose.pos);
+      curSlot.poseYaw = pose.yaw;
+      curSlot.posePitch = pose.pitch;
+      curSlot.capturedAtMs = nowMs;
+      curSlot.simClock = simClock;
+      curSlot.objectClock = objectClockVal;
+      curSlot.targetsPredicted = !!(targetMeta && targetMeta.predicted);
+      curSlot.predHorizonSec = (targetMeta && targetMeta.predicted) ? targetMeta.horizonSec : 0;
+      curSlot.predModel = (targetMeta && targetMeta.model) || 'velocity';
+      // Effective timestamp the rendered targets already represent (prevents double-extrapolation!)
+      curSlot.effectiveTargetClock = simClock + curSlot.predHorizonSec;
+      curSlot.valid = true;
+    }
+
+    function runFrameWarp(branch, destWarpedTarget, tearThreshold, useMotionVectors, liveClock, liveObjectClock) {
+      var curSlot = getCurSlot(branch);
+      // Only extrapolate the remaining time NOT already compensated by in-engine target prediction
+      var elapsedSec = Math.max(-0.2, Math.min(0.35, liveClock - curSlot.effectiveTargetClock));
+      // Rotating scene objects are NEVER part of Predictive Targets, so they always extrapolate from delayed objectClock
+      var objElapsedSec = Math.max(-0.2, Math.min(0.35, liveObjectClock - curSlot.objectClock));
+
+      warpMat.uniforms.uBaseColor.value = curSlot.colorTarget.texture;
+      warpMat.uniforms.uBaseDepth.value = curSlot.colorTarget.depthTexture;
+      warpMat.uniforms.uBaseVelocity.value = curSlot.velTarget.texture;
+      warpMat.uniforms.uBaseInvProjection.value.copy(curSlot.invProj);
+      warpMat.uniforms.uBaseMatrixWorld.value.copy(curSlot.matrixWorld);
+      warpMat.uniforms.uTargetView.value.copy(displayCamera.matrixWorldInverse);
+      warpMat.uniforms.uTargetViewProjection.value.copy(targetViewProj);
+      warpMat.uniforms.uBaseResolution.value.set(baseW, baseH);
+      warpMat.uniforms.uTearThreshold.value = tearThreshold;
+      warpMat.uniforms.uUseMotionVectors.value = useMotionVectors ? 1.0 : 0.0;
+      warpMat.uniforms.uMotionElapsedSec.value = elapsedSec;
+      warpMat.uniforms.uObjectMotionElapsedSec.value = objElapsedSec;
+
+      renderer.setRenderTarget(destWarpedTarget);
+      // Alpha = 0.0 unambiguously marks disoccluded void pixels
+      renderer.setClearColor(0x000000, 0.0);
+      renderer.clear(true, true, false);
+
+      // Pass 0: main continuous surfaces + 1-pixel-exact foreground silhouette edges (dMin)
+      warpMat.uniforms.uBridgePass.value = 0;
+      renderer.render(warpScene, quadCamera);
+
+      // Pass 1: 1-pixel-exact background silhouette edges (dMax) into the same Z-buffer
+      warpMat.uniforms.uBridgePass.value = 1;
+      renderer.render(warpScene, quadCamera);
+    }
+
+    var refViewPt = new THREE.Vector4(0, 0, -10.0, 1.0);
+    var refWorldPt = new THREE.Vector4();
+    var refClipPt = new THREE.Vector4();
+
+    function computeRigidWarpShiftUv(curSlot, outVec2) {
+      if (!curSlot.valid) {
+        outVec2.set(0, 0);
+        return;
+      }
+      refWorldPt.copy(refViewPt).applyMatrix4(curSlot.matrixWorld);
+      refClipPt.copy(refWorldPt).applyMatrix4(targetViewProj);
+      if (refClipPt.w > 0.01) {
+        outVec2.set((refClipPt.x / refClipPt.w) * 0.5, (refClipPt.y / refClipPt.w) * 0.5);
+      } else {
+        outVec2.set(0, 0);
+      }
+    }
+
+    function runInpainting(branch, warpedTarget, resultTarget, sharpness, edgeDither, ditherBandPx, useTemporalHistory, cloneMode) {
+      var scale = renderH / 720.0;
+      var s = Math.max(0, Math.min(1, sharpness));
+      var bandPx = Math.max(4.0, (typeof ditherBandPx === 'number' ? ditherBandPx : 28.0) * scale);
+      var curSlot = getCurSlot(branch);
+
+      // Simple Last-Frame mode: reuse the un-reprojected last Base Render as a 100%-coverage
+      // background layer behind the warped frame, dithering the void edge outward into valid pixels.
+      if (cloneMode === 'lastframe' && curSlot.valid) {
+        simpleInpaintMat.uniforms.uOriginalWarped.value = warpedTarget.texture;
+        simpleInpaintMat.uniforms.uBaseColor.value = curSlot.colorTarget.texture;
+        simpleInpaintMat.uniforms.uTexelSize.value.set(1 / renderW, 1 / renderH);
+        simpleInpaintMat.uniforms.uResolution.value.set(renderW, renderH);
+        simpleInpaintMat.uniforms.uOverscanScale.value = overscanScale;
+        simpleInpaintMat.uniforms.uSharpness.value = s;
+        simpleInpaintMat.uniforms.uEdgeDither.value = edgeDither ? 1.0 : 0.0;
+        simpleInpaintMat.uniforms.uDitherBandPx.value = bandPx;
+        simpleInpaintMat.uniforms.uNoisePhase.value = (frameCounter % 16);
+
+        renderer.setRenderTarget(resultTarget);
+        renderer.render(simpleInpaintScene, quadCamera);
+        return;
+      }
+
+      var prevSlot = getPrevSlot(branch);
+      var canUseTemporal = !!(useTemporalHistory && prevSlot.valid);
+
+      // Pure 0% smoothness with dithering OFF and temporal history OFF uses classic smooth diffusion
+      if (s <= 0.005 && !edgeDither && !canUseTemporal) {
+        inpaintMat.uniforms.uOriginalWarped.value = warpedTarget.texture;
+        inpaintMat.uniforms.uTexelSize.value.set(1 / renderW, 1 / renderH);
+
+        var readTex = warpedTarget.texture;
+        for (var i = 0; i < INPAINT_SCHEDULE.length; i++) {
+          var step = INPAINT_SCHEDULE[i];
+          var writeTarget = (i % 2 === 0) ? resultTarget : targets.inpaintScratch;
+
+          inpaintMat.uniforms.uPrevPass.value = readTex;
+          inpaintMat.uniforms.uRadius.value = Math.max(1.0, step.radius * scale);
+          inpaintMat.uniforms.uPassMode.value = step.mode;
+
+          renderer.setRenderTarget(writeTarget);
+          renderer.render(inpaintScene, quadCamera);
+
+          readTex = writeTarget.texture;
+        }
+        return;
+      }
+
+      // Unified Half-Res Jump-Flood Seed + Full-Res Temporal History Recovery + Sharpness + Edge Dithering
+      jfaSeedMat.uniforms.uOriginalWarped.value = warpedTarget.texture;
+      jfaSeedMat.uniforms.uTexelSize.value.set(1 / jfaW, 1 / jfaH);
+
+      var prevTex = warpedTarget.texture;
+      for (var j = 0; j < JFA_RADII.length; j++) {
+        var dst = (j % 2 === 0) ? targets.jfaPing : targets.jfaPong;
+        jfaSeedMat.uniforms.uPrevPass.value = prevTex;
+        jfaSeedMat.uniforms.uRadius.value = Math.max(1.0, JFA_RADII[j] * scale);
+        jfaSeedMat.uniforms.uIsInit.value = (j === 0) ? 1 : 0;
+
+        renderer.setRenderTarget(dst);
+        renderer.render(jfaSeedScene, quadCamera);
+        prevTex = dst.texture;
+      }
+
+      computeRigidWarpShiftUv(curSlot, jfaResolveMat.uniforms.uWarpShiftUv.value);
+
+      jfaResolveMat.uniforms.uOriginalWarped.value = warpedTarget.texture;
+      jfaResolveMat.uniforms.uSeedMap.value = targets.jfaPing.texture;
+      jfaResolveMat.uniforms.uTexelSize.value.set(1 / renderW, 1 / renderH);
+      jfaResolveMat.uniforms.uResolution.value.set(renderW, renderH);
+      jfaResolveMat.uniforms.uSharpness.value = s;
+      jfaResolveMat.uniforms.uEdgeDither.value = edgeDither ? 1.0 : 0.0;
+      jfaResolveMat.uniforms.uDitherBandPx.value = bandPx;
+      jfaResolveMat.uniforms.uCloneMode.value = (cloneMode === 'mirror') ? 1.0 : 0.0;
+      jfaResolveMat.uniforms.uUseTemporalHistory.value = canUseTemporal ? 1.0 : 0.0;
+      if (canUseTemporal) {
+        jfaResolveMat.uniforms.uPrevBaseColor.value = prevSlot.colorTarget.texture;
+        jfaResolveMat.uniforms.uPrevBaseDepth.value = prevSlot.colorTarget.depthTexture;
+        jfaResolveMat.uniforms.uPrevBaseVelocity.value = prevSlot.velTarget.texture;
+        jfaResolveMat.uniforms.uDisplayInvProjection.value.copy(displayCamera.projectionMatrixInverse);
+        jfaResolveMat.uniforms.uDisplayMatrixWorld.value.copy(displayCamera.matrixWorld);
+        jfaResolveMat.uniforms.uPrevBaseViewProj.value.copy(prevSlot.viewProj);
+        jfaResolveMat.uniforms.uPrevBaseView.value.copy(prevSlot.viewMatrix);
+      }
+      jfaResolveMat.uniforms.uNoisePhase.value = (frameCounter % 16);
+
+      renderer.setRenderTarget(resultTarget);
+      renderer.render(jfaResolveScene, quadCamera);
+    }
+
+    function measureDisocclusion(hasUnpred, hasPred) {
+      coverageMat.uniforms.uWarpedUnpred.value = targets.warpedUnpred.texture;
+      coverageMat.uniforms.uWarpedPred.value = targets.warpedPred.texture;
+
+      renderer.setRenderTarget(coverageTarget);
+      renderer.render(coverageScene, quadCamera);
+      renderer.readRenderTargetPixels(coverageTarget, 0, 0, COV_W, COV_H, coverageBuffer);
+
+      var sumU = 0;
+      var sumP = 0;
+      var totalPixels = COV_W * COV_H;
+      for (var i = 0; i < coverageBuffer.length; i += 4) {
+        sumU += coverageBuffer[i];
+        sumP += coverageBuffer[i + 1];
+      }
+
+      if (hasUnpred) {
+        telemetry.disoccludedUnpredPct = (sumU / (totalPixels * 255)) * 100;
+      }
+      if (hasPred) {
+        telemetry.disoccludedPredPct = (sumP / (totalPixels * 255)) * 100;
+      }
+    }
+
+    function resolveActiveModes(config) {
+      var fullMode;
+      if (config.viewMode === 'depth') {
+        fullMode = MODES.DEPTH_BUFFER;
+      } else if (config.viewMode === 'ground_truth') {
+        fullMode = MODES.GROUND_TRUTH;
+      } else if (config.frameWarp === false) {
+        fullMode = MODES.RAW_NO_WARP;
+      } else {
+        if (config.predictiveInput) {
+          fullMode = config.inpainting ? MODES.PRED_INPAINTED : MODES.PRED_VOIDS;
+        } else {
+          fullMode = config.inpainting ? MODES.INPAINTED : MODES.RAW_VOIDS;
+        }
+      }
+
+      if (config.viewMode === 'split') {
+        var left = config.splitLeft === 'active' ? fullMode : config.splitLeft;
+        var right = config.splitRight === 'active' ? fullMode : config.splitRight;
+        return { split: true, left: left, right: right };
+      }
+
+      return { split: false, left: fullMode, right: fullMode };
+    }
+
+    function modeUses(modes, targetMode) {
+      return modes.left === targetMode || (modes.split && modes.right === targetMode);
+    }
+
+    function render(nowMs, config) {
+      frameCounter++;
+
+      // Track rolling Display FPS (0.6s window) and detect browser VSync Display Hz
+      if (prevRenderNowMs > 0) {
+        var rawDelta = nowMs - prevRenderNowMs;
+        if (rawDelta >= 2.0 && rawDelta <= 100.0) {
+          recentFrameDeltas.push(rawDelta);
+          if (recentFrameDeltas.length > 35) recentFrameDeltas.shift();
+          if (recentFrameDeltas.length >= 10 && frameCounter % 6 === 0) {
+            var sorted = recentFrameDeltas.slice().sort(function (a, b) { return a - b; });
+            var medianDt = sorted[Math.floor(sorted.length * 0.5)];
+            telemetry.detectedDisplayHz = snapDisplayHz(1000 / medianDt);
+          }
+        }
+      }
+      prevRenderNowMs = nowMs;
+
+      displayFrameTimes.push(nowMs);
+      while (displayFrameTimes.length > 2 && nowMs - displayFrameTimes[0] > 600) {
+        displayFrameTimes.shift();
+      }
+      if (displayFrameTimes.length >= 2) {
+        var spanSec = (displayFrameTimes[displayFrameTimes.length - 1] - displayFrameTimes[0]) * 0.001;
+        if (spanSec > 0.05) {
+          telemetry.displayFps = (displayFrameTimes.length - 1) / spanSec;
+        }
+      }
+
+      var activeModes = resolveActiveModes(config);
+      var displayHz = telemetry.detectedDisplayHz;
+      var runAtDisplayHz = !!config.matchDisplayHz || !config.baseFpsCap || config.baseFpsCap >= displayHz;
+      var effectiveTargetFps = runAtDisplayHz
+        ? displayHz
+        : Math.max(10, Math.min(config.baseFpsCap, displayHz));
+      var targetIntervalMs = 1000 / effectiveTargetFps;
+      var measuredBaseIntervalMs = telemetry.baseFps > 4 ? (1000 / telemetry.baseFps) : targetIntervalMs;
+      // Use actual achieved Base Render frame time whenever VSync/GPU runs slower than the configured cap
+      var effectiveFrameTimeMs = (measuredBaseIntervalMs > targetIntervalMs * 1.12)
+        ? measuredBaseIntervalMs
+        : targetIntervalMs;
+
+      var engineLatencyMs = Math.max(0, config.engineLatencyMs);
+      // Total Latency = actual Base Render frame time + Engine Pipeline Latency
+      var totalLatencyMs = effectiveFrameTimeMs + engineLatencyMs;
+      var predHorizonMs = Math.max(0, config.predictionHorizonMs);
+      var useMotionVectors = config.motionVectors !== false;
+      var liveClock = sceneBundle.getTargetClock ? sceneBundle.getTargetClock() : 0;
+      var liveObjectClock = sceneBundle.getObjectClock ? sceneBundle.getObjectClock() : 0;
+
+      var curUnpred = getCurSlot(unpredBranch);
+      var curPred = getCurSlot(predBranch);
+
+      var needsUnpredWarp =
+        modeUses(activeModes, MODES.RAW_VOIDS) ||
+        modeUses(activeModes, MODES.INPAINTED) ||
+        (modeUses(activeModes, MODES.DEPTH_BUFFER) && !config.predictiveInput) ||
+        (!config.predictiveInput && config.frameWarp !== false);
+
+      var needsPredWarp =
+        modeUses(activeModes, MODES.PRED_VOIDS) ||
+        modeUses(activeModes, MODES.PRED_INPAINTED) ||
+        (modeUses(activeModes, MODES.DEPTH_BUFFER) && config.predictiveInput) ||
+        (config.predictiveInput && config.frameWarp !== false);
+
+      var needsUnpredBase =
+        needsUnpredWarp ||
+        !curUnpred.valid ||
+        (modeUses(activeModes, MODES.RAW_NO_WARP) && (activeModes.split || !config.predictiveInput));
+
+      var needsPredBase =
+        needsPredWarp ||
+        !curPred.valid ||
+        (modeUses(activeModes, MODES.RAW_NO_WARP) && !activeModes.split && config.predictiveInput);
+
+      var needsUnpredInpaint = modeUses(activeModes, MODES.INPAINTED);
+      var needsPredInpaint = modeUses(activeModes, MODES.PRED_INPAINTED);
+      var needsGroundTruth = modeUses(activeModes, MODES.GROUND_TRUTH);
+
+      // --- 1. Base Render (Heavy Pass) at Independent FPS Cap + Full Frame-Time & Engine Latency ---
+      var shouldCaptureBase =
+        !curUnpred.valid ||
+        !curPred.valid ||
+        runAtDisplayHz ||
+        (nowMs - lastBaseCaptureMs) >= Math.max(1.0, targetIntervalMs - 2.0);
+
+      if (shouldCaptureBase) {
+        // A frame rendered at effectiveTargetFps takes effectiveFrameTimeMs to finish plus engineLatencyMs
+        // of extra engine/queue delay, so its input & world state come from (nowMs - totalLatencyMs).
+        var delayedPose = cameraController.sampleHistoricalPose(nowMs, totalLatencyMs);
+        var baseSimClock = Math.max(0, liveClock - totalLatencyMs * 0.001);
+        var baseObjectClock = Math.max(0, liveObjectClock - totalLatencyMs * 0.001);
+        var usePredTargets = !!config.predictiveTargets;
+        var targetHorizonSec = predHorizonMs * 0.001;
+        var predModel = config.predictionModel || 'velocity';
+        var targetMeta = {
+          predicted: usePredTargets,
+          horizonSec: usePredTargets ? targetHorizonSec : 0,
+          model: predModel
+        };
+
+        if (config.rotatingObjects && sceneBundle.applyRotatingObjectsAtClock) {
+          // Rotating sculptures always render at delayed baseObjectClock (never predicted by Predictive Targets)
+          sceneBundle.applyRotatingObjectsAtClock(baseObjectClock);
+        }
+        if (config.movingTargets) {
+          if (usePredTargets && sceneBundle.applyTargetsPredicted) {
+            sceneBundle.applyTargetsPredicted(baseSimClock, targetHorizonSec, predModel);
+          } else if (sceneBundle.applyTargetsAtClock) {
+            sceneBundle.applyTargetsAtClock(baseSimClock);
+          }
+        }
+
+        var showWeapon = config.showWeapon !== false;
+        var livePoseNow = cameraController.getCurrentPose();
+        if (needsUnpredBase) {
+          captureBaseBranch(unpredBranch, delayedPose, nowMs, baseSimClock, baseObjectClock, useMotionVectors, effectiveFrameTimeMs, targetMeta, showWeapon);
+        }
+        if (needsPredBase) {
+          var predictedPose = cameraController.predictPose(
+            delayedPose,
+            predHorizonMs,
+            predModel
+          );
+          // Predictive Overshoot Guard (strictly for sudden stops & direction reversals):
+          // Only discard a predicted capture when prediction is pushing significantly (predShift > 0.08),
+          // the live camera has stopped or reversed relative to that push (motionAlign <= 0), AND the
+          // already-rendered predicted slot is genuinely closer to the live camera. During initial
+          // startup or continuous motion, motionAlign > 0 (or predShift ~ 0) so we NEVER skip captures.
+          var maxPredHoldMs = Math.max(180, totalLatencyMs + 120);
+          var curPredSlot = getCurSlot(predBranch);
+          var skipPredOvershoot = false;
+          if (config.predictiveOvershootGuard && !forcePredRefresh && curPredSlot.valid && (nowMs - curPredSlot.capturedAtMs) < maxPredHoldMs) {
+            var predDx = predictedPose.pos.x - delayedPose.pos.x;
+            var predDy = predictedPose.pos.y - delayedPose.pos.y;
+            var predDz = predictedPose.pos.z - delayedPose.pos.z;
+            var predDYaw = predictedPose.yaw - delayedPose.yaw;
+            while (predDYaw > Math.PI) predDYaw -= Math.PI * 2;
+            while (predDYaw < -Math.PI) predDYaw += Math.PI * 2;
+            var predDPitch = predictedPose.pitch - delayedPose.pitch;
+
+            var predShift =
+              Math.sqrt(predDx * predDx + predDy * predDy + predDz * predDz) +
+              Math.sqrt(predDYaw * predDYaw + predDPitch * predDPitch) * 2.2;
+
+            var liveV = livePoseNow.instLinVel || livePoseNow.linVel;
+            var liveYawV = (typeof livePoseNow.instAngVelYaw === 'number') ? livePoseNow.instAngVelYaw : livePoseNow.angVelYaw;
+            var livePitchV = (typeof livePoseNow.instAngVelPitch === 'number') ? livePoseNow.instAngVelPitch : livePoseNow.angVelPitch;
+
+            var motionAlign =
+              predDx * liveV.x +
+              predDy * liveV.y +
+              predDz * liveV.z +
+              (predDYaw * liveYawV + predDPitch * livePitchV) * 4.84;
+
+            if (predShift > 0.04 && motionAlign <= 0.001) {
+              var curPredErr = computePoseDistance(
+                curPredSlot.posePos, curPredSlot.poseYaw, curPredSlot.posePitch,
+                livePoseNow.pos, livePoseNow.yaw, livePoseNow.pitch
+              );
+              var newPredErr = computePoseDistance(
+                predictedPose.pos, predictedPose.yaw, predictedPose.pitch,
+                livePoseNow.pos, livePoseNow.yaw, livePoseNow.pitch
+              );
+              if (newPredErr > curPredErr + 0.002) {
+                skipPredOvershoot = true;
+              }
+            }
+          }
+          if (!skipPredOvershoot) {
+            captureBaseBranch(predBranch, predictedPose, nowMs, baseSimClock, baseObjectClock, useMotionVectors, effectiveFrameTimeMs, targetMeta, showWeapon);
+            forcePredRefresh = false;
+          }
+        }
+
+        // Restore live target & rotating object poses immediately for Ground Truth and display-rate raycasts
+        if (sceneBundle.applyTargetsAtClock && config.movingTargets) {
+          sceneBundle.applyTargetsAtClock(liveClock);
+        }
+        if (sceneBundle.applyRotatingObjectsAtClock && config.rotatingObjects) {
+          sceneBundle.applyRotatingObjectsAtClock(liveObjectClock);
+        }
+
+        lastBaseCaptureMs = nowMs;
+        telemetry.baseCapturePulse = 1.0;
+
+        baseCaptureTimes.push(nowMs);
+        while (baseCaptureTimes.length > 2 && nowMs - baseCaptureTimes[0] > 1200) {
+          baseCaptureTimes.shift();
+        }
+      } else {
+        telemetry.baseCapturePulse = Math.max(0, telemetry.baseCapturePulse - 0.08);
+      }
+
+      // Compute Base Render FPS readout cleanly
+      if (runAtDisplayHz) {
+        telemetry.baseFps = telemetry.displayFps;
+      } else if (baseCaptureTimes.length >= 2) {
+        var baseSpan = (baseCaptureTimes[baseCaptureTimes.length - 1] - baseCaptureTimes[0]) * 0.001;
+        if (baseSpan > 0.15) {
+          telemetry.baseFps = (baseCaptureTimes.length - 1) / baseSpan;
+        } else {
+          telemetry.baseFps = effectiveTargetFps;
+        }
+      } else {
+        telemetry.baseFps = effectiveTargetFps;
+      }
+
+      // --- 2. Update Current Display Camera Pose (60+ FPS) & Time the Full Frame Warp + Inpaint Stage ---
+      pollGpuTimerQueries();
+      var activeWarpQuery = null;
+      var warpCpuStart = performance.now();
+      if (timerExt && pendingGpuQueries.length < 4) {
+        activeWarpQuery = glCtx.createQuery();
+        glCtx.beginQuery(timerExt.TIME_ELAPSED_EXT, activeWarpQuery);
+      }
+
+      var currentPose = cameraController.getCurrentPose();
+      cameraController.applyPoseToCamera(displayCamera, currentPose);
+      displayCamera.updateMatrixWorld(true);
+      targetViewProj.multiplyMatrices(displayCamera.projectionMatrix, displayCamera.matrixWorldInverse);
+
+      // --- 3. Frame Warp Pass (Depth Reprojection + Per-Pixel 3D Motion Vector Extrapolation) ---
+      var tearThreshold = activeTearThreshold;
+      if (needsUnpredWarp) {
+        runFrameWarp(unpredBranch, targets.warpedUnpred, tearThreshold, useMotionVectors, liveClock, liveObjectClock);
+      }
+      if (needsPredWarp) {
+        runFrameWarp(predBranch, targets.warpedPred, tearThreshold, useMotionVectors, liveClock, liveObjectClock);
+      }
+
+      // --- 4. Multi-Step Depth-Aware + Temporal History Inpainting Pass ---
+      var sharpness = (typeof config.inpaintSharpness === 'number') ? config.inpaintSharpness : 0.85;
+      var edgeDither = !!config.inpaintEdgeDither;
+      var ditherBandPx = (typeof config.inpaintDitherBandPx === 'number') ? config.inpaintDitherBandPx : 28;
+      var cloneMode = config.inpaintCloneMode || 'translate';
+      if (needsUnpredInpaint) {
+        runInpainting(unpredBranch, targets.warpedUnpred, targets.inpaintUnpred, sharpness, edgeDither, ditherBandPx, useMotionVectors, cloneMode);
+      }
+      if (needsPredInpaint) {
+        runInpainting(predBranch, targets.warpedPred, targets.inpaintPred, sharpness, edgeDither, ditherBandPx, useMotionVectors, cloneMode);
+      }
+
+      // --- 5. Optional Ground-Truth Zero-Latency Reference Pass ---
+      if (needsGroundTruth) {
+        renderer.setRenderTarget(targets.groundTruth);
+        renderer.setClearColor(0x0c1320, 1.0);
+        renderer.clear(true, true, false);
+        renderer.render(worldScene, displayCamera);
+      }
+
+      // --- 5B. View-Space FPS Weapon Overlay Pass (smooth Display FPS, never warps/jerks!) ---
+      var showWeaponNow = !!(config.showWeapon !== false && sceneBundle.weaponScene);
+      if (sceneBundle.setWeaponVisible) {
+        sceneBundle.setWeaponVisible(showWeaponNow);
+      }
+      if (showWeaponNow) {
+        var updateWeaponNow = shouldCaptureBase || config.frameWarp !== false || config.viewMode !== 'full';
+        if (updateWeaponNow) {
+          renderer.setRenderTarget(targets.weaponOverlay);
+          renderer.setClearColor(0x000000, 0.0);
+          renderer.clear(true, true, false);
+          renderer.render(sceneBundle.weaponScene, weaponCamera);
+        }
+      }
+
+      // --- 7. Final Composite & Split-Screen Wipe Pass to Canvas ---
+      var usePredRaw = !activeModes.split && config.predictiveInput;
+      var activeRawSlot = usePredRaw ? getCurSlot(predBranch) : getCurSlot(unpredBranch);
+      compositeMat.uniforms.uWarpedUnpred.value = targets.warpedUnpred.texture;
+      compositeMat.uniforms.uInpaintUnpred.value = targets.inpaintUnpred.texture;
+      compositeMat.uniforms.uWarpedPred.value = targets.warpedPred.texture;
+      compositeMat.uniforms.uInpaintPred.value = targets.inpaintPred.texture;
+      compositeMat.uniforms.uGroundTruth.value = targets.groundTruth.texture;
+      compositeMat.uniforms.uBaseRaw.value = activeRawSlot.colorTarget.texture;
+      compositeMat.uniforms.uWeaponOverlay.value = targets.weaponOverlay.texture;
+      compositeMat.uniforms.uShowWeapon.value = showWeaponNow ? 1.0 : 0.0;
+      compositeMat.uniforms.uOverscanScale.value = overscanScale;
+      compositeMat.uniforms.uSplitEnabled.value = activeModes.split ? 1.0 : 0.0;
+      compositeMat.uniforms.uSplitPos.value = config.splitPos;
+      compositeMat.uniforms.uLeftMode.value = activeModes.left;
+      compositeMat.uniforms.uRightMode.value = activeModes.right;
+      compositeMat.uniforms.uDepthUsePred.value = config.predictiveInput ? 1 : 0;
+
+      if (config.antialias !== false) {
+        renderer.setRenderTarget(targets.aaComposite);
+        renderer.render(compositeScene, quadCamera);
+
+        fxaaMat.uniforms.uInputTex.value = targets.aaComposite.texture;
+        fxaaMat.uniforms.uTexelSize.value.set(1 / renderW, 1 / renderH);
+        fxaaMat.uniforms.uSplitEnabled.value = activeModes.split ? 1.0 : 0.0;
+        fxaaMat.uniforms.uSplitPos.value = config.splitPos;
+
+        renderer.setRenderTarget(null);
+        renderer.render(fxaaScene, quadCamera);
+      } else {
+        renderer.setRenderTarget(null);
+        renderer.render(compositeScene, quadCamera);
+      }
+
+      // Finish timing the full input-to-Frame-Warp+Inpaint+Composite stage (before GPU readback)
+      if (activeWarpQuery) {
+        glCtx.endQuery(timerExt.TIME_ELAPSED_EXT);
+        pendingGpuQueries.push(activeWarpQuery);
+      }
+      var warpCpuElapsed = performance.now() - warpCpuStart;
+      cpuWarpMsEma = (frameCounter <= 2) ? warpCpuElapsed : (cpuWarpMsEma * 0.82 + warpCpuElapsed * 0.18);
+      telemetry.warpProcessMs = hasValidGpuTimer ? gpuWarpMsEma : cpuWarpMsEma;
+      telemetry.warpTimerSource = hasValidGpuTimer ? 'GPU' : 'CPU';
+
+      // --- 6. Periodic GPU Disoccluded Pixel % Readback (every 4th frame, outside warp timer!) ---
+      if (frameCounter % 4 === 0) {
+        measureDisocclusion(needsUnpredWarp, needsPredWarp);
+      }
+
+      // Active telemetry summary: Simulated Latency = Effective Base Frame Time + Engine Pipeline Latency
+      telemetry.engineLatencyMs = engineLatencyMs;
+      telemetry.frameIntervalMs = effectiveFrameTimeMs;
+      telemetry.simulatedLatencyMs = totalLatencyMs;
+      telemetry.predictionOffsetMs = config.predictiveInput ? predHorizonMs : 0;
+      if (config.viewMode === 'full' && config.frameWarp === false) {
+        telemetry.activeDisoccludedPct = 0.0;
+      } else {
+        telemetry.activeDisoccludedPct = config.predictiveInput
+          ? telemetry.disoccludedPredPct
+          : telemetry.disoccludedUnpredPct;
+      }
+    }
+
+    function forceBaseCapture() {
+      lastBaseCaptureMs = -99999;
+      baseCaptureTimes.length = 0;
+      forcePredRefresh = true;
+    }
+
+    function getAimCamera(config) {
+      if (config.viewMode === 'full' && config.frameWarp === false) {
+        var slot = config.predictiveInput ? getCurSlot(predBranch) : getCurSlot(unpredBranch);
+        if (slot.valid) {
+          rawAimCamera.matrixAutoUpdate = false;
+          rawAimCamera.matrixWorld.copy(slot.matrixWorld);
+          rawAimCamera.matrixWorldInverse.copy(slot.matrixWorld).invert();
+          return rawAimCamera;
+        }
+      }
+      return displayCamera;
+    }
+
+    function applyDisplayedTargetsForAim(config) {
+      var liveClock = sceneBundle.getTargetClock ? sceneBundle.getTargetClock() : 0;
+      if (!config.movingTargets) return liveClock;
+
+      var slot = config.predictiveInput ? getCurSlot(predBranch) : getCurSlot(unpredBranch);
+      if (!slot.valid) return liveClock;
+
+      if (config.viewMode === 'full' && config.frameWarp !== false && config.motionVectors !== false) {
+        // Motion-vector extrapolated targets closely match live position (or predicted + intra-frame delta)
+        if (slot.targetsPredicted && sceneBundle.applyTargetsPredicted) {
+          var totalH = slot.predHorizonSec + Math.max(-0.2, Math.min(0.35, liveClock - slot.effectiveTargetClock));
+          sceneBundle.applyTargetsPredicted(slot.simClock, totalH, slot.predModel);
+        } else if (sceneBundle.applyTargetsAtClock) {
+          sceneBundle.applyTargetsAtClock(liveClock);
+        }
+      } else if (slot.targetsPredicted && sceneBundle.applyTargetsPredicted) {
+        sceneBundle.applyTargetsPredicted(slot.simClock, slot.predHorizonSec, slot.predModel);
+      } else if (sceneBundle.applyTargetsAtClock) {
+        sceneBundle.applyTargetsAtClock(slot.simClock);
+      }
+      return liveClock;
+    }
+
+    return {
+      resize: resize,
+      render: render,
+      telemetry: telemetry,
+      forceBaseCapture: forceBaseCapture,
+      setWarpQuality: setWarpQuality,
+      setOverscan: setOverscan,
+      getAimCamera: getAimCamera,
+      applyDisplayedTargetsForAim: applyDisplayedTargetsForAim,
+      capabilities: {
+        isWebGL2: isWebGL2,
+        canHalfFloat: canHalfFloat
+      }
+    };
+  }
+
+  window.FrameWarp.createReprojectionPipeline = createReprojectionPipeline;
+})();
