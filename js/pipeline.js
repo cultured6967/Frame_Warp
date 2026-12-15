@@ -107,6 +107,9 @@
         posePos: new THREE.Vector3(),
         poseYaw: 0,
         posePitch: 0,
+        poseLinVel: new THREE.Vector3(),
+        poseAngVelYaw: 0,
+        poseAngVelPitch: 0,
         capturedAtMs: 0,
         simClock: 0,
         objectClock: 0,
@@ -584,11 +587,18 @@
 
     // Pipeline state & telemetry
     var lastBaseCaptureMs = -99999;
+    var prevBaseGapMs = 16.67;
+    var fgGenCountThisCycle = 0;
+    var fgLastFrameWasGenerated = false;
+    var fgCurrentSubStepMs = 0;
     var baseCaptureTimes = [];
     var displayFrameTimes = [];
+    var fgOutputTimes = [];
     var recentFrameDeltas = [];
     var prevRenderNowMs = 0;
     var frameCounter = 0;
+    var fgExtrapCamera = new THREE.PerspectiveCamera(FOV, 16 / 9, NEAR, FAR);
+    var fgExtrapPos = new THREE.Vector3();
 
     var STANDARD_HZ = [24, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 160, 165, 180, 240, 300, 360];
 
@@ -607,6 +617,8 @@
       displayFps: 60,
       detectedDisplayHz: 60,
       baseFps: 60,
+      fgFps: 60,
+      fgActive: false,
       simulatedLatencyMs: 106.7,
       engineLatencyMs: 90,
       frameIntervalMs: 16.7,
@@ -638,6 +650,8 @@
       baseCamera.updateProjectionMatrix();
       rawAimCamera.aspect = aspect;
       rawAimCamera.updateProjectionMatrix();
+      fgExtrapCamera.aspect = aspect;
+      fgExtrapCamera.updateProjectionMatrix();
       weaponCamera.aspect = aspect;
       weaponCamera.updateProjectionMatrix();
 
@@ -683,6 +697,10 @@
       curSlot.posePos.copy(pose.pos);
       curSlot.poseYaw = pose.yaw;
       curSlot.posePitch = pose.pitch;
+      if (pose.linVel) curSlot.poseLinVel.copy(pose.linVel);
+      else curSlot.poseLinVel.set(0, 0, 0);
+      curSlot.poseAngVelYaw = pose.angVelYaw || 0;
+      curSlot.poseAngVelPitch = pose.angVelPitch || 0;
       curSlot.capturedAtMs = nowMs;
       curSlot.simClock = simClock;
       curSlot.objectClock = objectClockVal;
@@ -694,20 +712,26 @@
       curSlot.valid = true;
     }
 
-    function runFrameWarp(branch, destWarpedTarget, tearThreshold, useMotionVectors, liveClock, liveObjectClock) {
+    function runFrameWarp(branch, destWarpedTarget, tearThreshold, useMotionVectors, liveClock, liveObjectClock, overrideElapsedSec, overrideCam, overrideViewProj) {
       var curSlot = getCurSlot(branch);
+      var warpCam = overrideCam || displayCamera;
+      var warpVP = overrideViewProj || targetViewProj;
       // Only extrapolate the remaining time NOT already compensated by in-engine target prediction
-      var elapsedSec = Math.max(-0.2, Math.min(0.35, liveClock - curSlot.effectiveTargetClock));
+      var elapsedSec = (typeof overrideElapsedSec === 'number')
+        ? overrideElapsedSec
+        : Math.max(-0.2, Math.min(0.35, liveClock - curSlot.effectiveTargetClock));
       // Rotating scene objects are NEVER part of Predictive Targets, so they always extrapolate from delayed objectClock
-      var objElapsedSec = Math.max(-0.2, Math.min(0.35, liveObjectClock - curSlot.objectClock));
+      var objElapsedSec = (typeof overrideElapsedSec === 'number')
+        ? overrideElapsedSec
+        : Math.max(-0.2, Math.min(0.35, liveObjectClock - curSlot.objectClock));
 
       warpMat.uniforms.uBaseColor.value = curSlot.colorTarget.texture;
       warpMat.uniforms.uBaseDepth.value = curSlot.colorTarget.depthTexture;
       warpMat.uniforms.uBaseVelocity.value = curSlot.velTarget.texture;
       warpMat.uniforms.uBaseInvProjection.value.copy(curSlot.invProj);
       warpMat.uniforms.uBaseMatrixWorld.value.copy(curSlot.matrixWorld);
-      warpMat.uniforms.uTargetView.value.copy(displayCamera.matrixWorldInverse);
-      warpMat.uniforms.uTargetViewProjection.value.copy(targetViewProj);
+      warpMat.uniforms.uTargetView.value.copy(warpCam.matrixWorldInverse);
+      warpMat.uniforms.uTargetViewProjection.value.copy(warpVP);
       warpMat.uniforms.uBaseResolution.value.set(baseW, baseH);
       warpMat.uniforms.uTearThreshold.value = tearThreshold;
       warpMat.uniforms.uUseMotionVectors.value = useMotionVectors ? 1.0 : 0.0;
@@ -988,7 +1012,12 @@
       var engineLatencyMs = Math.max(0, config.engineLatencyMs);
       // Total Latency = actual Base Render frame time + Engine Pipeline Latency
       var totalLatencyMs = effectiveFrameTimeMs + engineLatencyMs;
-      var predHorizonMs = Math.max(0, config.predictionHorizonMs);
+      var rawPredHorizonMs = Math.max(0, config.predictionHorizonMs);
+      // With Extrapolation Frame Gen + Predictive Input, predict 1/2 the jump so both the real
+      // frame and the 1/2-gap FG frame minimize warp error before being corrected by live sampling.
+      var fgEnabled = !!config.frameGen;
+      var fgMult = fgEnabled ? Math.max(2, Math.min(8, Math.round(config.frameGenMult || 2))) : 1;
+      var predHorizonMs = fgEnabled ? (rawPredHorizonMs * 0.5) : rawPredHorizonMs;
       var useMotionVectors = config.motionVectors !== false;
       var liveClock = sceneBundle.getTargetClock ? sceneBundle.getTargetClock() : 0;
       var liveObjectClock = sceneBundle.getObjectClock ? sceneBundle.getObjectClock() : 0;
@@ -1126,7 +1155,16 @@
           sceneBundle.applyRotatingObjectsAtClock(liveObjectClock);
         }
 
+        if (lastBaseCaptureMs > 0) {
+          var measuredGap = nowMs - lastBaseCaptureMs;
+          if (measuredGap >= 8.0 && measuredGap <= 250.0) {
+            prevBaseGapMs = prevBaseGapMs * 0.65 + measuredGap * 0.35;
+          }
+        } else {
+          prevBaseGapMs = targetIntervalMs;
+        }
         lastBaseCaptureMs = nowMs;
+        fgGenCountThisCycle = 0;
         telemetry.baseCapturePulse = 1.0;
 
         baseCaptureTimes.push(nowMs);
@@ -1137,7 +1175,42 @@
         telemetry.baseCapturePulse = Math.max(0, telemetry.baseCapturePulse - 0.08);
       }
 
-      // Compute Base Render FPS readout cleanly
+      // Presentation cadence:
+      // - FG OFF: present once per real Base Render tick (1x Base FPS — pure latency reduction)
+      // - FG ON:  present on Real Base tick AND at k/N of the previous real frame gap (k = 1..fgMult-1)
+      var fgGapMs = Math.max(8.0, prevBaseGapMs || targetIntervalMs);
+      var fgStepMs = fgGapMs / fgMult;
+      var sinceBaseMs = nowMs - lastBaseCaptureMs;
+      var nextFgSlot = fgGenCountThisCycle + 1;
+      var isFgSubTick =
+        fgEnabled &&
+        !shouldCaptureBase &&
+        nextFgSlot < fgMult &&
+        (sinceBaseMs >= Math.max(1.0, nextFgSlot * fgStepMs - 2.5));
+      var isFgOutputTick = shouldCaptureBase || isFgSubTick;
+      if (fgEnabled) {
+        if (shouldCaptureBase) {
+          fgLastFrameWasGenerated = false;
+          fgCurrentSubStepMs = 0;
+          fgOutputTimes.push(nowMs);
+        } else if (isFgSubTick) {
+          // Advance slot count (handles display Hz caps cleanly if multiple sub-slots elapsed)
+          var targetSlot = Math.min(fgMult - 1, Math.max(nextFgSlot, Math.round(sinceBaseMs / fgStepMs)));
+          fgGenCountThisCycle = targetSlot;
+          fgLastFrameWasGenerated = true;
+          fgCurrentSubStepMs = targetSlot * fgStepMs;
+          fgOutputTimes.push(nowMs);
+        }
+        while (fgOutputTimes.length > 2 && nowMs - fgOutputTimes[0] > 1200) {
+          fgOutputTimes.shift();
+        }
+      } else {
+        fgLastFrameWasGenerated = false;
+        fgCurrentSubStepMs = 0;
+        fgOutputTimes.length = 0;
+      }
+
+      // Compute Base Render FPS and Extrapolation FG FPS readouts cleanly
       if (runAtDisplayHz) {
         telemetry.baseFps = telemetry.displayFps;
       } else if (baseCaptureTimes.length >= 2) {
@@ -1151,11 +1224,25 @@
         telemetry.baseFps = effectiveTargetFps;
       }
 
+      telemetry.fgActive = fgEnabled;
+      if (fgEnabled) {
+        if (fgOutputTimes.length >= 2) {
+          var fgSpan = (fgOutputTimes[fgOutputTimes.length - 1] - fgOutputTimes[0]) * 0.001;
+          telemetry.fgFps = (fgSpan > 0.15)
+            ? ((fgOutputTimes.length - 1) / fgSpan)
+            : Math.min(telemetry.displayFps, telemetry.baseFps * fgMult);
+        } else {
+          telemetry.fgFps = Math.min(telemetry.displayFps, telemetry.baseFps * fgMult);
+        }
+      } else {
+        telemetry.fgFps = telemetry.displayFps;
+      }
+
       // --- 2. Update Current Display Camera Pose (60+ FPS) & Time the Full Frame Warp + Inpaint Stage ---
       pollGpuTimerQueries();
       var activeWarpQuery = null;
       var warpCpuStart = performance.now();
-      if (timerExt && pendingGpuQueries.length < 4) {
+      if (isFgOutputTick && timerExt && pendingGpuQueries.length < 4) {
         activeWarpQuery = glCtx.createQuery();
         glCtx.beginQuery(timerExt.TIME_ELAPSED_EXT, activeWarpQuery);
       }
@@ -1191,24 +1278,68 @@
       }
 
       // --- 3. Frame Warp Pass (Depth Reprojection + Per-Pixel 3D Motion Vector Extrapolation) ---
-      var tearThreshold = activeTearThreshold;
-      if (needsUnpredWarp) {
-        runFrameWarp(unpredBranch, targets.warpedUnpred, tearThreshold, useMotionVectors, liveClock, liveObjectClock);
-      }
-      if (needsPredWarp) {
-        runFrameWarp(predBranch, targets.warpedPred, tearThreshold, useMotionVectors, liveClock, liveObjectClock);
+      // When Extrapolation FG is ON + Frame Warp is OFF in Full View:
+      //   - Real Base tick shows RAW_NO_WARP
+      //   - k/N-gap FG ticks extrapolate the previous real frame forward by +(k/N) * prevBaseGapMs
+      var pureExtrapFgFrame = fgEnabled && config.viewMode === 'full' && config.frameWarp === false && fgLastFrameWasGenerated;
+      var fgExtrapViewProj = null;
+      var fgExtrapSec = fgCurrentSubStepMs * 0.001;
+      if (pureExtrapFgFrame) {
+        var fgBranch = config.predictiveInput ? predBranch : unpredBranch;
+        var fgSlot = getCurSlot(fgBranch);
+        if (fgSlot.valid) {
+          fgExtrapPos.copy(fgSlot.posePos).addScaledVector(fgSlot.poseLinVel, fgExtrapSec);
+          cameraController.applyPoseToCamera(fgExtrapCamera, {
+            pos: fgExtrapPos,
+            yaw: fgSlot.poseYaw + fgSlot.poseAngVelYaw * fgExtrapSec,
+            pitch: Math.max(-1.35, Math.min(1.35, fgSlot.posePitch + fgSlot.poseAngVelPitch * fgExtrapSec))
+          });
+          fgExtrapCamera.updateMatrixWorld(true);
+          fgExtrapViewProj = new THREE.Matrix4().multiplyMatrices(fgExtrapCamera.projectionMatrix, fgExtrapCamera.matrixWorldInverse);
+          var fgMode = config.predictiveInput
+            ? (config.inpainting ? MODES.PRED_INPAINTED : MODES.PRED_VOIDS)
+            : (config.inpainting ? MODES.INPAINTED : MODES.RAW_VOIDS);
+          activeModes = { split: false, left: fgMode, right: fgMode };
+          if (config.predictiveInput) {
+            needsPredWarp = true;
+            needsPredInpaint = !!config.inpainting;
+          } else {
+            needsUnpredWarp = true;
+            needsUnpredInpaint = !!config.inpainting;
+          }
+        }
       }
 
-      // --- 4. Multi-Step Depth-Aware + Temporal History Inpainting Pass ---
-      var sharpness = (typeof config.inpaintSharpness === 'number') ? config.inpaintSharpness : 0.85;
-      var edgeDither = !!config.inpaintEdgeDither;
-      var ditherBandPx = (typeof config.inpaintDitherBandPx === 'number') ? config.inpaintDitherBandPx : 28;
-      var cloneMode = config.inpaintCloneMode || 'translate';
-      if (needsUnpredInpaint) {
-        runInpainting(unpredBranch, targets.warpedUnpred, targets.inpaintUnpred, sharpness, edgeDither, ditherBandPx, useMotionVectors, cloneMode);
-      }
-      if (needsPredInpaint) {
-        runInpainting(predBranch, targets.warpedPred, targets.inpaintPred, sharpness, edgeDither, ditherBandPx, useMotionVectors, cloneMode);
+      var tearThreshold = activeTearThreshold;
+      if (isFgOutputTick) {
+        if (needsUnpredWarp) {
+          runFrameWarp(
+            unpredBranch, targets.warpedUnpred, tearThreshold, useMotionVectors, liveClock, liveObjectClock,
+            pureExtrapFgFrame ? fgExtrapSec : undefined,
+            pureExtrapFgFrame ? fgExtrapCamera : undefined,
+            pureExtrapFgFrame ? fgExtrapViewProj : undefined
+          );
+        }
+        if (needsPredWarp) {
+          runFrameWarp(
+            predBranch, targets.warpedPred, tearThreshold, useMotionVectors, liveClock, liveObjectClock,
+            pureExtrapFgFrame ? fgExtrapSec : undefined,
+            pureExtrapFgFrame ? fgExtrapCamera : undefined,
+            pureExtrapFgFrame ? fgExtrapViewProj : undefined
+          );
+        }
+
+        // --- 4. Multi-Step Depth-Aware + Temporal History Inpainting Pass ---
+        var sharpness = (typeof config.inpaintSharpness === 'number') ? config.inpaintSharpness : 0.85;
+        var edgeDither = !!config.inpaintEdgeDither;
+        var ditherBandPx = (typeof config.inpaintDitherBandPx === 'number') ? config.inpaintDitherBandPx : 28;
+        var cloneMode = config.inpaintCloneMode || 'translate';
+        if (needsUnpredInpaint) {
+          runInpainting(unpredBranch, targets.warpedUnpred, targets.inpaintUnpred, sharpness, edgeDither, ditherBandPx, useMotionVectors, cloneMode);
+        }
+        if (needsPredInpaint) {
+          runInpainting(predBranch, targets.warpedPred, targets.inpaintPred, sharpness, edgeDither, ditherBandPx, useMotionVectors, cloneMode);
+        }
       }
 
       // --- 5. Optional Ground-Truth Zero-Latency Reference Pass ---
@@ -1219,13 +1350,13 @@
         renderer.render(worldScene, displayCamera);
       }
 
-      // --- 5B. View-Space FPS Weapon Overlay Pass (smooth Display FPS, never warps/jerks!) ---
+      // --- 5B. View-Space FPS Weapon Overlay Pass ---
       var showWeaponNow = !!(config.showWeapon !== false && sceneBundle.weaponScene);
       if (sceneBundle.setWeaponVisible) {
         sceneBundle.setWeaponVisible(showWeaponNow);
       }
       if (showWeaponNow) {
-        var updateWeaponNow = shouldCaptureBase || config.frameWarp !== false || config.viewMode !== 'full';
+        var updateWeaponNow = isFgOutputTick || config.viewMode !== 'full';
         if (updateWeaponNow) {
           renderer.setRenderTarget(targets.weaponOverlay);
           renderer.setClearColor(0x000000, 0.0);
@@ -1273,8 +1404,10 @@
         glCtx.endQuery(timerExt.TIME_ELAPSED_EXT);
         pendingGpuQueries.push(activeWarpQuery);
       }
-      var warpCpuElapsed = performance.now() - warpCpuStart;
-      cpuWarpMsEma = (frameCounter <= 2) ? warpCpuElapsed : (cpuWarpMsEma * 0.82 + warpCpuElapsed * 0.18);
+      if (isFgOutputTick) {
+        var warpCpuElapsed = performance.now() - warpCpuStart;
+        cpuWarpMsEma = (frameCounter <= 2) ? warpCpuElapsed : (cpuWarpMsEma * 0.82 + warpCpuElapsed * 0.18);
+      }
       telemetry.warpProcessMs = hasValidGpuTimer ? gpuWarpMsEma : cpuWarpMsEma;
       telemetry.warpTimerSource = hasValidGpuTimer ? 'GPU' : 'CPU';
 
@@ -1300,6 +1433,9 @@
     function forceBaseCapture() {
       lastBaseCaptureMs = -99999;
       baseCaptureTimes.length = 0;
+      fgOutputTimes.length = 0;
+      fgGenCountThisCycle = 0;
+      fgCurrentSubStepMs = 0;
       forcePredRefresh = true;
     }
 

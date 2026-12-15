@@ -38,6 +38,8 @@
     var sceneBundle = FW.createParallaxScene(renderer);
     var config = {
       frameWarp: true,
+      frameGen: false,
+      frameGenMult: 2,
       autoDisengageWarp: false,
       edgeVoidTolerancePct: 25,
       motionVectors: false,
@@ -49,6 +51,8 @@
       predictiveTargets: false,
       predictionHorizonMs: 67.7,
       predictionModel: 'velocity', // 'velocity' | 'acceleration'
+      predictionFiltering: true,
+      doubleInputSampling: false,
       matchLatency: true,
       inpainting: false,
       inpaintSharpness: 1.0, // 0.0 (Smooth) .. 1.0 (Sharp Clone)
@@ -91,6 +95,10 @@
     var elCheckAdvanced = document.getElementById('check-advanced');
     var elToggleFrameWarp = document.getElementById('toggle-framewarp');
     var elDescFrameWarp = document.getElementById('desc-framewarp');
+    var elToggleFrameGen = document.getElementById('toggle-framegen');
+    var elDescFrameGen = document.getElementById('desc-framegen');
+    var elSliderFgMult = document.getElementById('slider-fg-mult');
+    var elLabelFgMult = document.getElementById('label-fg-mult');
     var elToggleAutoDisengage = document.getElementById('toggle-auto-disengage');
     var elDescAutoDisengage = document.getElementById('desc-auto-disengage');
     var elSliderEdgeTolerance = document.getElementById('slider-edge-tolerance');
@@ -113,6 +121,10 @@
     var elSliderHorizon = document.getElementById('slider-horizon');
     var elLabelHorizon = document.getElementById('label-horizon');
     var elCheckMatch = document.getElementById('check-match-latency');
+    var elTogglePredFilter = document.getElementById('toggle-pred-filter');
+    var elDescPredFilter = document.getElementById('desc-pred-filter');
+    var elToggleDoubleSample = document.getElementById('toggle-double-sample');
+    var elDescDoubleSample = document.getElementById('desc-double-sample');
 
     var elToggleInpainting = document.getElementById('toggle-inpainting');
     var elDescInpainting = document.getElementById('desc-inpainting');
@@ -153,6 +165,7 @@
     var elBtnResetScore = document.getElementById('btn-reset-score');
 
     var elValFps = document.getElementById('val-fps');
+    var elValFpsSub = document.getElementById('val-fps-sub');
     var elValWarpTime = document.getElementById('val-warp-time');
     var elValLatency = document.getElementById('val-latency');
     var elValInpaintStatus = document.getElementById('val-inpaint-status');
@@ -364,8 +377,9 @@
       elSliderHorizon.value = String(hRounded);
       elLabelHorizon.textContent = formatMs(hRounded) + ' ms';
       var modelTag = config.predictionModel === 'acceleration' ? '2nd-Order' : '1st-Order';
+      var effH = config.frameGen ? (hRounded * 0.5) : hRounded;
       elDescPredictive.textContent = config.predictiveInput
-        ? 'ON · +' + formatMs(hRounded) + ' ms (' + modelTag + ')'
+        ? 'ON · +' + formatMs(effH) + ' ms (' + modelTag + (config.frameGen ? ', ½-jump' : '') + ')'
         : 'OFF · Delayed base pose';
       elDescOvershoot.textContent = config.predictiveOvershootGuard
         ? 'ON · Discard overshot stop/reversal frames'
@@ -377,6 +391,39 @@
         var btn = predModelButtons[i];
         btn.classList.toggle('active', btn.getAttribute('data-pred-model') === config.predictionModel);
       }
+      elTogglePredFilter.checked = config.predictionFiltering;
+      elDescPredFilter.textContent = config.predictionFiltering
+        ? 'ON · EMA smoothing for prediction'
+        : 'OFF · Raw unfiltered velocity/accel';
+      elToggleDoubleSample.checked = config.doubleInputSampling;
+      var hzNow = Math.round(pipeline.telemetry.detectedDisplayHz || 60);
+      elDescDoubleSample.textContent = config.doubleInputSampling
+        ? 'ON · ' + (hzNow * 2) + ' Hz (2× Display Hz) sampling'
+        : 'OFF · ' + hzNow + ' Hz (1× Display Hz) sampling';
+    }
+
+    var highRateSampleTimer = null;
+    var highRateIntervalMs = 0;
+
+    function syncInputSamplingTimer() {
+      var hzNow = Math.max(20, Math.round(pipeline.telemetry.detectedDisplayHz || 60));
+      var targetMs = Math.max(4, Math.round(500 / hzNow));
+      if (!config.doubleInputSampling) {
+        if (highRateSampleTimer !== null) {
+          clearInterval(highRateSampleTimer);
+          highRateSampleTimer = null;
+          highRateIntervalMs = 0;
+        }
+        return;
+      }
+      if (highRateSampleTimer !== null && highRateIntervalMs === targetMs) return;
+      if (highRateSampleTimer !== null) clearInterval(highRateSampleTimer);
+      highRateIntervalMs = targetMs;
+      highRateSampleTimer = setInterval(function () {
+        if (!document.hidden) {
+          cameraController.sampleHighRate(performance.now());
+        }
+      }, targetMs);
     }
 
     function syncFrameWarpUI() {
@@ -388,7 +435,7 @@
         elDescFrameWarp.textContent = 'AUTO-OFF · Edge void > ' + config.edgeVoidTolerancePct + '%';
         elDescFrameWarp.classList.add('warn');
       } else {
-        elDescFrameWarp.textContent = 'ON · Instant 60+ FPS warp';
+        elDescFrameWarp.textContent = 'ON · Low-latency depth reprojection';
         elDescFrameWarp.classList.remove('warn');
       }
       elToggleAutoDisengage.checked = config.autoDisengageWarp;
@@ -397,6 +444,20 @@
         : 'OFF · Ignore edge void tolerance';
       elSliderEdgeTolerance.value = String(config.edgeVoidTolerancePct);
       elLabelEdgeTolerance.textContent = config.edgeVoidTolerancePct + '%';
+
+      elToggleFrameGen.checked = config.frameGen;
+      elSliderFgMult.value = String(config.frameGenMult);
+      elLabelFgMult.textContent = config.frameGenMult + '\u00d7';
+      if (!config.frameGen) {
+        elDescFrameGen.textContent = 'OFF · 1× native frame cadence';
+      } else {
+        var hz = Math.round(pipeline.telemetry.detectedDisplayHz || 60);
+        var realCap = config.matchDisplayHz ? hz : Math.min(config.baseFpsCap, hz);
+        var fgTarget = Math.min(hz, realCap * config.frameGenMult);
+        elDescFrameGen.textContent = (realCap * config.frameGenMult > hz)
+          ? 'ON · ' + realCap + ' → ' + fgTarget + ' FG (' + config.frameGenMult + '× capped by ' + hz + ' Hz)'
+          : 'ON · ' + realCap + ' real → ' + fgTarget + ' FG (' + config.frameGenMult + '× extrap)';
+      }
     }
 
     function syncMotionVecUI() {
@@ -522,6 +583,7 @@
       elSliderLatency.value = String(config.engineLatencyMs);
       elLabelLatency.textContent = config.engineLatencyMs + ' ms';
       syncFpsSliderBounds(pipeline.telemetry.detectedDisplayHz || 60);
+      syncFrameWarpUI();
       if (config.matchLatency) {
         config.predictionHorizonMs = getTotalLatencyMs();
         syncPredictiveUI();
@@ -563,6 +625,31 @@
     elToggleFrameWarp.addEventListener('change', function () {
       config.frameWarp = this.checked;
       syncFrameWarpUI();
+    });
+
+    elToggleFrameGen.addEventListener('change', function () {
+      config.frameGen = this.checked;
+      // If enabling FG while Base FPS is locked to full Display Hz, auto-drop Base FPS to DisplayHz/fgMult
+      // so Multi-Frame Generation is immediately visible!
+      if (config.frameGen && config.matchDisplayHz) {
+        var hz = Math.max(20, Math.round(pipeline.telemetry.detectedDisplayHz || 60));
+        config.matchDisplayHz = false;
+        config.baseFpsCap = Math.max(10, Math.round(hz / config.frameGenMult));
+        syncLatencyUI();
+      }
+      syncFrameWarpUI();
+      syncPredictiveUI();
+      pipeline.forceBaseCapture();
+    });
+
+    elSliderFgMult.addEventListener('input', function () {
+      config.frameGenMult = parseInt(this.value, 10);
+      if (!config.frameGen) {
+        config.frameGen = true;
+      }
+      syncFrameWarpUI();
+      syncPredictiveUI();
+      pipeline.forceBaseCapture();
     });
 
     elToggleAutoDisengage.addEventListener('change', function () {
@@ -649,6 +736,18 @@
         pipeline.forceBaseCapture();
       });
     }
+
+    elTogglePredFilter.addEventListener('change', function () {
+      config.predictionFiltering = this.checked;
+      cameraController.setPredictionFiltering(config.predictionFiltering);
+      syncPredictiveUI();
+    });
+
+    elToggleDoubleSample.addEventListener('change', function () {
+      config.doubleInputSampling = this.checked;
+      syncInputSamplingTimer();
+      syncPredictiveUI();
+    });
 
     elToggleInpainting.addEventListener('change', function () {
       config.inpainting = this.checked;
@@ -925,6 +1024,8 @@
       if (t.detectedDisplayHz && t.detectedDisplayHz !== lastKnownDisplayHz) {
         lastKnownDisplayHz = t.detectedDisplayHz;
         syncLatencyUI();
+        syncInputSamplingTimer();
+        syncPredictiveUI();
       } else if (config.matchLatency) {
         var liveTotal = Math.min(300, Math.round(t.simulatedLatencyMs * 10) / 10);
         if (Math.abs(config.predictionHorizonMs - liveTotal) >= 0.2) {
@@ -933,11 +1034,16 @@
         }
       }
 
-      var presentedFps = (config.viewMode === 'full' && (!config.frameWarp || t.warpAutoDisengaged))
-        ? t.baseFps
-        : t.displayFps;
-      elValFps.textContent = presentedFps.toFixed(1);
-      if (config.viewMode === 'full' && (!config.frameWarp || t.warpAutoDisengaged)) {
+      if (config.frameGen) {
+        elValFps.textContent = (t.fgFps || t.displayFps).toFixed(1) + ' FG';
+        elValFpsSub.textContent = (t.baseFps || 0).toFixed(1) + ' real (' + config.frameGenMult + '\u00d7)';
+        elValFpsSub.classList.remove('hidden');
+      } else {
+        // Without Frame Gen, presented FPS matches actual Base Render FPS (not Display Hz!)
+        elValFps.textContent = (t.baseFps || t.displayFps).toFixed(1);
+        elValFpsSub.classList.add('hidden');
+      }
+      if (config.viewMode === 'full' && (!config.frameWarp || t.warpAutoDisengaged) && !config.frameGen) {
         elValWarpTime.textContent = t.warpAutoDisengaged ? 'AUTO-OFF' : 'OFF';
       } else {
         var wt = t.warpProcessMs || 0;

@@ -172,6 +172,15 @@ body {
   color: var(--text-primary);
 }
 
+.metric-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent-emerald);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+
 .metric-value.cyan { color: var(--accent-cyan); }
 .metric-value.amber { color: var(--accent-amber); }
 .metric-value.emerald { color: var(--accent-emerald); }

@@ -34,6 +34,7 @@
       autoSweep: true,
       sweepTime: 0.45,
       sweepSpeed: 1.0,
+      predictionFiltering: true,
 
       fpsMode: false,
       isPointerLocked: false,
@@ -333,10 +334,17 @@
       state.angAccelPitch = 0;
       state.sweepTime = 0;
       state.history.length = 0;
+      lastStepMs = 0;
     }
 
+    var lastStepMs = 0;
+
     function update(dt, nowMs) {
-      var safeDt = clamp(dt, 0.001, 0.05);
+      var elapsedMs = lastStepMs > 0 ? (nowMs - lastStepMs) : (dt * 1000);
+      // Avoid tiny sub-1.5ms intervals when 2x high-rate sampling fires just before rAF
+      if (lastStepMs > 0 && elapsedMs < 1.5) return;
+      lastStepMs = nowMs;
+      var safeDt = clamp(elapsedMs * 0.001, 0.0015, 0.05);
 
       state.prevPos.copy(state.pos);
       state.prevYaw = state.yaw;
@@ -420,12 +428,12 @@
       state.instAngVelYaw = instAngYaw;
       state.instAngVelPitch = instAngPitch;
 
-      var velAlpha = 1.0 - Math.exp(-safeDt / 0.026);
+      var velAlpha = state.predictionFiltering ? (1.0 - Math.exp(-safeDt / 0.026)) : 1.0;
       state.linVel.lerp(instLinVel, velAlpha);
       state.angVelYaw += (instAngYaw - state.angVelYaw) * velAlpha;
       state.angVelPitch += (instAngPitch - state.angVelPitch) * velAlpha;
 
-      // Estimate linear & angular acceleration (2nd order) via damped EMA (tau = 45ms)
+      // Estimate linear & angular acceleration (2nd order) via damped EMA (tau = 45ms) or raw
       instLinAccel.subVectors(state.linVel, prevLinVel).divideScalar(safeDt);
       var instAngAccelYaw = (state.angVelYaw - prevAngYaw) / safeDt;
       var instAngAccelPitch = (state.angVelPitch - prevAngPitch) / safeDt;
@@ -434,7 +442,7 @@
       instAngAccelYaw = clamp(instAngAccelYaw, -26.0, 26.0);
       instAngAccelPitch = clamp(instAngAccelPitch, -26.0, 26.0);
 
-      var accelAlpha = 1.0 - Math.exp(-safeDt / 0.045);
+      var accelAlpha = state.predictionFiltering ? (1.0 - Math.exp(-safeDt / 0.045)) : 1.0;
       state.linAccel.lerp(instLinAccel, accelAlpha);
       state.angAccelYaw += (instAngAccelYaw - state.angAccelYaw) * accelAlpha;
       state.angAccelPitch += (instAngAccelPitch - state.angAccelPitch) * accelAlpha;
@@ -608,6 +616,12 @@
       requestPointerLock: requestPointerLock,
       exitPointerLock: exitPointerLock,
       resetCamera: resetCamera,
+      sampleHighRate: function (nowMs) {
+        update(0.008, nowMs);
+      },
+      setPredictionFiltering: function (enabled) {
+        state.predictionFiltering = !!enabled;
+      },
       setAutoSweep: function (enabled) {
         state.autoSweep = !!enabled;
       },

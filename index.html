@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Frame Warp — Depth Reprojection &amp; Asynchronous Timewarp Demo</title>
-  <link rel="stylesheet" href="styles.css?v=7" />
+  <link rel="stylesheet" href="styles.css?v=9" />
 </head>
 <body>
   <div id="viewport-root">
@@ -38,6 +38,7 @@
         <div class="metric">
           <span class="metric-label">FPS</span>
           <span class="metric-value cyan" id="val-fps">60.0</span>
+          <span class="metric-sub hidden" id="val-fps-sub">30.0 real</span>
         </div>
         <div class="metric" title="Measured time from sampling latest input through Frame Warp, Inpainting, and Composite">
           <span class="metric-label">Warp + Inpaint</span>
@@ -159,6 +160,34 @@
             </label>
           </div>
 
+          <div class="advanced-only" id="row-framegen">
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">Frame Gen (Extrap)</span>
+                <span class="toggle-desc" id="desc-framegen">OFF &middot; 1&times; native frame cadence</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-framegen" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="slider-header compact">
+              <label for="slider-fg-mult">FG Multiplier</label>
+              <span class="slider-val" id="label-fg-mult">2&times;</span>
+            </div>
+            <input type="range" id="slider-fg-mult" min="2" max="8" step="1" value="2" />
+            <div class="slider-ticks">
+              <span>2&times;</span>
+              <span>3&times;</span>
+              <span>4&times;</span>
+              <span>5&times;</span>
+              <span>6&times;</span>
+              <span>7&times;</span>
+              <span>8&times;</span>
+            </div>
+          </div>
+
           <div class="toggle-row advanced-only">
             <div class="toggle-meta">
               <span class="toggle-name">Motion Vectors</span>
@@ -265,6 +294,28 @@
             <div class="segmented two-col" role="group" aria-label="Prediction Model">
               <button type="button" class="seg-btn active" data-pred-model="velocity" id="btn-pred-vel">Velocity (1st)</button>
               <button type="button" class="seg-btn" data-pred-model="acceleration" id="btn-pred-accel">Vel + Accel (2nd)</button>
+            </div>
+
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">Prediction Filtering</span>
+                <span class="toggle-desc" id="desc-pred-filter">ON &middot; EMA smoothing for prediction</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-pred-filter" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">2&times; Input Sampling</span>
+                <span class="toggle-desc" id="desc-double-sample">OFF &middot; 1&times; Display Hz pose sampling</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-double-sample" />
+                <span class="switch-track"></span>
+              </label>
             </div>
           </div>
         </section>
@@ -488,8 +539,8 @@
   <script src="vendor/three.min.js"></script>
   <script src="js/shaders.js?v=2"></script>
   <script src="js/scene.js?v=2"></script>
-  <script src="js/cameraController.js?v=2"></script>
-  <script src="js/pipeline.js?v=6"></script>
-  <script src="js/main.js?v=6"></script>
+  <script src="js/cameraController.js?v=8"></script>
+  <script src="js/pipeline.js?v=11"></script>
+  <script src="js/main.js?v=11"></script>
 </body>
 </html>
