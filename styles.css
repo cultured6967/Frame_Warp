@@ -374,6 +374,13 @@ body {
   flex-direction: row;
 }
 
+.toggle-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
 .help-strip.advanced-only {
   flex-direction: row;
   flex-wrap: wrap;

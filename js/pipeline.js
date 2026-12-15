@@ -244,7 +244,7 @@
     }
 
     function allocateBaseTargets() {
-      var baseKeys = ['baseUnpred0', 'baseUnpred1', 'velUnpred0', 'velUnpred1', 'basePred0', 'basePred1', 'velPred0', 'velPred1'];
+      var baseKeys = ['baseUnpred0', 'baseUnpred1', 'velUnpred0', 'velUnpred1', 'basePred0', 'basePred1', 'velPred0', 'velPred1', 'ssrScratch'];
       for (var i = 0; i < baseKeys.length; i++) {
         var t = targets[baseKeys[i]];
         if (t) {
@@ -266,6 +266,14 @@
       targets.basePred1 = createBaseTarget(baseW, baseH);
       targets.velPred0 = createNearestTarget(baseW, baseH, true);
       targets.velPred1 = createNearestTarget(baseW, baseH, true);
+      targets.ssrScratch = new THREE.WebGLRenderTarget(baseW, baseH, {
+        type: colorBufferType,
+        format: THREE.RGBAFormat,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        depthBuffer: false,
+        stencilBuffer: false
+      });
 
       unpredBranch.slots[0].colorTarget = targets.baseUnpred0;
       unpredBranch.slots[0].velTarget = targets.velUnpred0;
@@ -300,17 +308,20 @@
 
       targets.warpedUnpred = createNearestTarget(renderW, renderH, true);
       targets.warpedPred = createNearestTarget(renderW, renderH, true);
+      targets.warpedInterpA = createNearestTarget(renderW, renderH, true);
+      targets.warpedInterpB = createNearestTarget(renderW, renderH, true);
       targets.inpaintUnpred = createNearestTarget(renderW, renderH, false);
       targets.inpaintPred = createNearestTarget(renderW, renderH, false);
       targets.inpaintScratch = createNearestTarget(renderW, renderH, false);
       targets.jfaPing = createNearestTarget(jfaW, jfaH, false);
       targets.jfaPong = createNearestTarget(jfaW, jfaH, false);
-      targets.groundTruth = new THREE.WebGLRenderTarget(renderW, renderH, {
+      targets.groundTruth = createBaseTarget(renderW, renderH);
+      targets.ssrGtScratch = new THREE.WebGLRenderTarget(renderW, renderH, {
         type: colorBufferType,
         format: THREE.RGBAFormat,
         minFilter: THREE.LinearFilter,
         magFilter: THREE.LinearFilter,
-        depthBuffer: true,
+        depthBuffer: false,
         stencilBuffer: false
       });
       targets.weaponOverlay = createNearestTarget(renderW, renderH, true);
@@ -585,6 +596,79 @@
     coverageMesh.frustumCulled = false;
     coverageScene.add(coverageMesh);
 
+    // --- Pass 5: Screen-Space Reflections (SSR) & Copy Scenes ---
+    var ssrScene = new THREE.Scene();
+    var ssrMat = new THREE.ShaderMaterial({
+      vertexShader: Shaders.FULLSCREEN_VERTEX,
+      fragmentShader: Shaders.SSR_FRAGMENT,
+      uniforms: {
+        uBaseColor: { value: null },
+        uBaseDepth: { value: null },
+        uInvProjection: { value: new THREE.Matrix4() },
+        uMatrixWorld: { value: new THREE.Matrix4() },
+        uView: { value: new THREE.Matrix4() },
+        uViewProj: { value: new THREE.Matrix4() },
+        uResolution: { value: new THREE.Vector2(renderW, renderH) },
+        uNear: { value: NEAR },
+        uFar: { value: FAR }
+      },
+      depthTest: false,
+      depthWrite: false
+    });
+    var ssrMesh = new THREE.Mesh(fsQuadGeom, ssrMat);
+    ssrMesh.frustumCulled = false;
+    ssrScene.add(ssrMesh);
+
+    var copyScene = new THREE.Scene();
+    var copyMat = new THREE.ShaderMaterial({
+      vertexShader: Shaders.FULLSCREEN_VERTEX,
+      fragmentShader: Shaders.COPY_FRAGMENT,
+      uniforms: { uTex: { value: null } },
+      depthTest: false,
+      depthWrite: false
+    });
+    var copyMesh = new THREE.Mesh(fsQuadGeom, copyMat);
+    copyMesh.frustumCulled = false;
+    copyScene.add(copyMesh);
+
+    var bidirInterpScene = new THREE.Scene();
+    var bidirInterpMat = new THREE.ShaderMaterial({
+      vertexShader: Shaders.FULLSCREEN_VERTEX,
+      fragmentShader: Shaders.BIDIR_INTERP_FRAGMENT,
+      uniforms: {
+        uWarpedA: { value: null },
+        uWarpedB: { value: null },
+        uAlpha: { value: 0.5 }
+      },
+      depthTest: false,
+      depthWrite: false
+    });
+    var bidirInterpMesh = new THREE.Mesh(fsQuadGeom, bidirInterpMat);
+    bidirInterpMesh.frustumCulled = false;
+    bidirInterpScene.add(bidirInterpMesh);
+
+    var fgInterpViewProj = new THREE.Matrix4();
+
+    var ssrViewProjTmp = new THREE.Matrix4();
+    function applySsrPass(colorTarget, scratchTarget, cam, w, h) {
+      ssrMat.uniforms.uBaseColor.value = colorTarget.texture;
+      ssrMat.uniforms.uBaseDepth.value = colorTarget.depthTexture;
+      ssrMat.uniforms.uInvProjection.value.copy(cam.projectionMatrixInverse);
+      ssrMat.uniforms.uMatrixWorld.value.copy(cam.matrixWorld);
+      ssrMat.uniforms.uView.value.copy(cam.matrixWorldInverse);
+      ssrViewProjTmp.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+      ssrMat.uniforms.uViewProj.value.copy(ssrViewProjTmp);
+      ssrMat.uniforms.uResolution.value.set(w, h);
+
+      renderer.setRenderTarget(scratchTarget);
+      renderer.render(ssrScene, quadCamera);
+
+      // Copy SSR result back into colorTarget without touching its DepthTexture
+      copyMat.uniforms.uTex.value = scratchTarget.texture;
+      renderer.setRenderTarget(colorTarget);
+      renderer.render(copyScene, quadCamera);
+    }
+
     // Pipeline state & telemetry
     var lastBaseCaptureMs = -99999;
     var prevBaseGapMs = 16.67;
@@ -668,12 +752,12 @@
       fxaaMat.uniforms.uTexelSize.value.set(1 / w, 1 / h);
     }
 
-    function captureBaseBranch(branch, pose, nowMs, simClock, objectClockVal, renderMotionVectors, frameIntervalMs, targetMeta, showWeapon) {
-      // Promote current slot to previous temporal-history slot once enough time has elapsed (~45ms)
-      // or whenever Base FPS is capped below ~35 FPS so temporal history covers moving targets cleanly.
+    function captureBaseBranch(branch, pose, nowMs, simClock, objectClockVal, renderMotionVectors, frameIntervalMs, targetMeta, showWeapon, enableSsr, forcePromote) {
+      // Promote current slot to previous temporal-history slot once enough time has elapsed (~45ms),
+      // whenever Base FPS is capped below ~35 FPS, or on every capture when Interpolation FG is active.
       var curSlot = getCurSlot(branch);
       var prevSlot = getPrevSlot(branch);
-      if (curSlot.valid && (!prevSlot.valid || frameIntervalMs >= 28 || (nowMs - prevSlot.capturedAtMs) >= 48)) {
+      if (curSlot.valid && (forcePromote || !prevSlot.valid || frameIntervalMs >= 28 || (nowMs - prevSlot.capturedAtMs) >= 48)) {
         branch.curIdx = 1 - branch.curIdx;
         curSlot = getCurSlot(branch);
       }
@@ -685,6 +769,10 @@
       renderer.setClearColor(0x0c1320, 1.0);
       renderer.clear(true, true, false);
       renderer.render(worldScene, baseCamera);
+
+      if (enableSsr && targets.ssrScratch) {
+        applySsrPass(curSlot.colorTarget, targets.ssrScratch, baseCamera, baseW, baseH);
+      }
 
       if (renderMotionVectors && sceneBundle.renderVelocityPass) {
         sceneBundle.renderVelocityPass(renderer, baseCamera, curSlot.velTarget);
@@ -712,8 +800,8 @@
       curSlot.valid = true;
     }
 
-    function runFrameWarp(branch, destWarpedTarget, tearThreshold, useMotionVectors, liveClock, liveObjectClock, overrideElapsedSec, overrideCam, overrideViewProj) {
-      var curSlot = getCurSlot(branch);
+    function runFrameWarp(branch, destWarpedTarget, tearThreshold, useMotionVectors, liveClock, liveObjectClock, overrideElapsedSec, overrideCam, overrideViewProj, overrideSlot) {
+      var curSlot = overrideSlot || getCurSlot(branch);
       var warpCam = overrideCam || displayCamera;
       var warpVP = overrideViewProj || targetViewProj;
       // Only extrapolate the remaining time NOT already compensated by in-engine target prediction
@@ -1016,8 +1104,12 @@
       // With Extrapolation Frame Gen + Predictive Input, predict 1/2 the jump so both the real
       // frame and the 1/2-gap FG frame minimize warp error before being corrected by live sampling.
       var fgEnabled = !!config.frameGen;
+      var fgMode = config.frameGenMode || 'extrapolate'; // 'extrapolate' | 'interpolate'
+      var fgInterp = fgEnabled && fgMode === 'interpolate';
       var fgMult = fgEnabled ? Math.max(2, Math.min(8, Math.round(config.frameGenMult || 2))) : 1;
-      var predHorizonMs = fgEnabled ? (rawPredHorizonMs * 0.5) : rawPredHorizonMs;
+      // Extrapolation FG predicts 1/2 the jump; Interpolation FG predicts the full jump so curSlot
+      // brackets ahead of displayCamera while prevSlot sits behind it for bidirectional void filling!
+      var predHorizonMs = (fgEnabled && !fgInterp) ? (rawPredHorizonMs * 0.5) : rawPredHorizonMs;
       var useMotionVectors = config.motionVectors !== false;
       var liveClock = sceneBundle.getTargetClock ? sceneBundle.getTargetClock() : 0;
       var liveObjectClock = sceneBundle.getObjectClock ? sceneBundle.getObjectClock() : 0;
@@ -1086,9 +1178,10 @@
         }
 
         var showWeapon = config.showWeapon !== false;
+        var enableSsr = !!config.ssr;
         var livePoseNow = cameraController.getCurrentPose();
         if (needsUnpredBase) {
-          captureBaseBranch(unpredBranch, delayedPose, nowMs, baseSimClock, baseObjectClock, useMotionVectors, effectiveFrameTimeMs, targetMeta, showWeapon);
+          captureBaseBranch(unpredBranch, delayedPose, nowMs, baseSimClock, baseObjectClock, useMotionVectors, effectiveFrameTimeMs, targetMeta, showWeapon, enableSsr, fgInterp);
         }
         if (needsPredBase) {
           var predictedPose = cameraController.predictPose(
@@ -1142,7 +1235,7 @@
             }
           }
           if (!skipPredOvershoot) {
-            captureBaseBranch(predBranch, predictedPose, nowMs, baseSimClock, baseObjectClock, useMotionVectors, effectiveFrameTimeMs, targetMeta, showWeapon);
+            captureBaseBranch(predBranch, predictedPose, nowMs, baseSimClock, baseObjectClock, useMotionVectors, effectiveFrameTimeMs, targetMeta, showWeapon, enableSsr, fgInterp);
             forcePredRefresh = false;
           }
         }
@@ -1277,29 +1370,30 @@
         telemetry.warpAutoDisengaged = false;
       }
 
-      // --- 3. Frame Warp Pass (Depth Reprojection + Per-Pixel 3D Motion Vector Extrapolation) ---
-      // When Extrapolation FG is ON + Frame Warp is OFF in Full View:
-      //   - Real Base tick shows RAW_NO_WARP
-      //   - k/N-gap FG ticks extrapolate the previous real frame forward by +(k/N) * prevBaseGapMs
-      var pureExtrapFgFrame = fgEnabled && config.viewMode === 'full' && config.frameWarp === false && fgLastFrameWasGenerated;
+      // --- 3. Frame Warp Pass (Depth Reprojection + Per-Pixel 3D Motion Vector Extrapolation / Bidirectional Interpolation) ---
+      var activeFgBranch = config.predictiveInput ? predBranch : unpredBranch;
+      var fgPrevSlot = getPrevSlot(activeFgBranch);
+      var fgCurSlot = getCurSlot(activeFgBranch);
+      var canBidirInterp = fgInterp && config.viewMode === 'full' && fgPrevSlot.valid && fgCurSlot.valid;
+
+      // Pure Extrapolation FG (Frame Warp OFF + Extrapolate mode on generated sub-ticks)
+      var pureExtrapFgFrame = fgEnabled && !fgInterp && config.viewMode === 'full' && config.frameWarp === false && fgLastFrameWasGenerated;
       var fgExtrapViewProj = null;
       var fgExtrapSec = fgCurrentSubStepMs * 0.001;
       if (pureExtrapFgFrame) {
-        var fgBranch = config.predictiveInput ? predBranch : unpredBranch;
-        var fgSlot = getCurSlot(fgBranch);
-        if (fgSlot.valid) {
-          fgExtrapPos.copy(fgSlot.posePos).addScaledVector(fgSlot.poseLinVel, fgExtrapSec);
+        if (fgCurSlot.valid) {
+          fgExtrapPos.copy(fgCurSlot.posePos).addScaledVector(fgCurSlot.poseLinVel, fgExtrapSec);
           cameraController.applyPoseToCamera(fgExtrapCamera, {
             pos: fgExtrapPos,
-            yaw: fgSlot.poseYaw + fgSlot.poseAngVelYaw * fgExtrapSec,
-            pitch: Math.max(-1.35, Math.min(1.35, fgSlot.posePitch + fgSlot.poseAngVelPitch * fgExtrapSec))
+            yaw: fgCurSlot.poseYaw + fgCurSlot.poseAngVelYaw * fgExtrapSec,
+            pitch: Math.max(-1.35, Math.min(1.35, fgCurSlot.posePitch + fgCurSlot.poseAngVelPitch * fgExtrapSec))
           });
           fgExtrapCamera.updateMatrixWorld(true);
-          fgExtrapViewProj = new THREE.Matrix4().multiplyMatrices(fgExtrapCamera.projectionMatrix, fgExtrapCamera.matrixWorldInverse);
-          var fgMode = config.predictiveInput
+          fgExtrapViewProj = fgInterpViewProj.multiplyMatrices(fgExtrapCamera.projectionMatrix, fgExtrapCamera.matrixWorldInverse);
+          var fgOutMode = config.predictiveInput
             ? (config.inpainting ? MODES.PRED_INPAINTED : MODES.PRED_VOIDS)
             : (config.inpainting ? MODES.INPAINTED : MODES.RAW_VOIDS);
-          activeModes = { split: false, left: fgMode, right: fgMode };
+          activeModes = { split: false, left: fgOutMode, right: fgOutMode };
           if (config.predictiveInput) {
             needsPredWarp = true;
             needsPredInpaint = !!config.inpainting;
@@ -1310,23 +1404,85 @@
         }
       }
 
+      // Bidirectional Interpolation FG (FSR 3.1-style): warps prevSlot forward + curSlot backward and merges!
+      var useBidirInterpNow = canBidirInterp && (config.frameWarp !== false || fgLastFrameWasGenerated);
+      if (canBidirInterp && config.frameWarp === false && !fgLastFrameWasGenerated) {
+        // Classic FSR3 real tick: show prevSlot cleanly (1 base frame delayed endpoint A)
+        activeModes = { split: false, left: MODES.RAW_NO_WARP, right: MODES.RAW_NO_WARP };
+      }
+      if (useBidirInterpNow) {
+        var interpMode = config.predictiveInput
+          ? (config.inpainting ? MODES.PRED_INPAINTED : MODES.PRED_VOIDS)
+          : (config.inpainting ? MODES.INPAINTED : MODES.RAW_VOIDS);
+        activeModes = { split: false, left: interpMode, right: interpMode };
+        if (config.predictiveInput) {
+          needsPredWarp = true;
+          needsPredInpaint = !!config.inpainting;
+        } else {
+          needsUnpredWarp = true;
+          needsUnpredInpaint = !!config.inpainting;
+        }
+      }
+
       var tearThreshold = activeTearThreshold;
       if (isFgOutputTick) {
-        if (needsUnpredWarp) {
-          runFrameWarp(
-            unpredBranch, targets.warpedUnpred, tearThreshold, useMotionVectors, liveClock, liveObjectClock,
-            pureExtrapFgFrame ? fgExtrapSec : undefined,
-            pureExtrapFgFrame ? fgExtrapCamera : undefined,
-            pureExtrapFgFrame ? fgExtrapViewProj : undefined
-          );
-        }
-        if (needsPredWarp) {
-          runFrameWarp(
-            predBranch, targets.warpedPred, tearThreshold, useMotionVectors, liveClock, liveObjectClock,
-            pureExtrapFgFrame ? fgExtrapSec : undefined,
-            pureExtrapFgFrame ? fgExtrapCamera : undefined,
-            pureExtrapFgFrame ? fgExtrapViewProj : undefined
-          );
+        if (useBidirInterpNow) {
+          var interpAlpha = fgLastFrameWasGenerated
+            ? Math.max(0.05, Math.min(0.95, fgGenCountThisCycle / fgMult))
+            : 0.5;
+          var destTarget = config.predictiveInput ? targets.warpedPred : targets.warpedUnpred;
+          var warpCamUse = displayCamera;
+          var warpVpUse = targetViewProj;
+          var elapsedA = undefined;
+          var elapsedB = undefined;
+
+          if (config.frameWarp === false) {
+            // Pure Interpolation between prevSlot (A) and curSlot (B) at fraction interpAlpha
+            fgExtrapPos.lerpVectors(fgPrevSlot.posePos, fgCurSlot.posePos, interpAlpha);
+            var dYawI = fgCurSlot.poseYaw - fgPrevSlot.poseYaw;
+            while (dYawI > Math.PI) dYawI -= Math.PI * 2;
+            while (dYawI < -Math.PI) dYawI += Math.PI * 2;
+            cameraController.applyPoseToCamera(fgExtrapCamera, {
+              pos: fgExtrapPos,
+              yaw: fgPrevSlot.poseYaw + dYawI * interpAlpha,
+              pitch: fgPrevSlot.posePitch + (fgCurSlot.posePitch - fgPrevSlot.posePitch) * interpAlpha
+            });
+            fgExtrapCamera.updateMatrixWorld(true);
+            fgInterpViewProj.multiplyMatrices(fgExtrapCamera.projectionMatrix, fgExtrapCamera.matrixWorldInverse);
+            warpCamUse = fgExtrapCamera;
+            warpVpUse = fgInterpViewProj;
+            var slotDtSec = Math.max(0.004, Math.min(0.25, (fgCurSlot.capturedAtMs - fgPrevSlot.capturedAtMs) * 0.001));
+            elapsedA = interpAlpha * slotDtSec;
+            elapsedB = -(1.0 - interpAlpha) * slotDtSec;
+          }
+
+          // Forward-warp prevSlot (A) and backward-warp curSlot (B) into the exact same pose
+          runFrameWarp(activeFgBranch, targets.warpedInterpA, tearThreshold, useMotionVectors, liveClock, liveObjectClock, elapsedA, warpCamUse, warpVpUse, fgPrevSlot);
+          runFrameWarp(activeFgBranch, targets.warpedInterpB, tearThreshold, useMotionVectors, liveClock, liveObjectClock, elapsedB, warpCamUse, warpVpUse, fgCurSlot);
+
+          // Bidirectional depth-aware merge into destTarget (fills disocclusions with real pixels!)
+          bidirInterpMat.uniforms.uWarpedA.value = targets.warpedInterpA.texture;
+          bidirInterpMat.uniforms.uWarpedB.value = targets.warpedInterpB.texture;
+          bidirInterpMat.uniforms.uAlpha.value = interpAlpha;
+          renderer.setRenderTarget(destTarget);
+          renderer.render(bidirInterpScene, quadCamera);
+        } else {
+          if (needsUnpredWarp) {
+            runFrameWarp(
+              unpredBranch, targets.warpedUnpred, tearThreshold, useMotionVectors, liveClock, liveObjectClock,
+              pureExtrapFgFrame ? fgExtrapSec : undefined,
+              pureExtrapFgFrame ? fgExtrapCamera : undefined,
+              pureExtrapFgFrame ? fgExtrapViewProj : undefined
+            );
+          }
+          if (needsPredWarp) {
+            runFrameWarp(
+              predBranch, targets.warpedPred, tearThreshold, useMotionVectors, liveClock, liveObjectClock,
+              pureExtrapFgFrame ? fgExtrapSec : undefined,
+              pureExtrapFgFrame ? fgExtrapCamera : undefined,
+              pureExtrapFgFrame ? fgExtrapViewProj : undefined
+            );
+          }
         }
 
         // --- 4. Multi-Step Depth-Aware + Temporal History Inpainting Pass ---
@@ -1348,6 +1504,9 @@
         renderer.setClearColor(0x0c1320, 1.0);
         renderer.clear(true, true, false);
         renderer.render(worldScene, displayCamera);
+        if (config.ssr && targets.ssrGtScratch) {
+          applySsrPass(targets.groundTruth, targets.ssrGtScratch, displayCamera, renderW, renderH);
+        }
       }
 
       // --- 5B. View-Space FPS Weapon Overlay Pass ---
@@ -1367,7 +1526,11 @@
 
       // --- 7. Final Composite & Split-Screen Wipe Pass to Canvas ---
       var usePredRaw = !activeModes.split && config.predictiveInput;
-      var activeRawSlot = usePredRaw ? getCurSlot(predBranch) : getCurSlot(unpredBranch);
+      var activeRawBranch = usePredRaw ? predBranch : unpredBranch;
+      // In classic FSR3 Interpolation (Frame Warp OFF), real ticks display prevSlot (1-frame holdback)
+      var activeRawSlot = (canBidirInterp && config.frameWarp === false && !fgLastFrameWasGenerated)
+        ? getPrevSlot(activeRawBranch)
+        : getCurSlot(activeRawBranch);
       compositeMat.uniforms.uWarpedUnpred.value = targets.warpedUnpred.texture;
       compositeMat.uniforms.uInpaintUnpred.value = targets.inpaintUnpred.texture;
       compositeMat.uniforms.uWarpedPred.value = targets.warpedPred.texture;

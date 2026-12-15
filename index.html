@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Frame Warp — Depth Reprojection &amp; Asynchronous Timewarp Demo</title>
-  <link rel="stylesheet" href="styles.css?v=9" />
+  <link rel="stylesheet" href="styles.css?v=12" />
 </head>
 <body>
   <div id="viewport-root">
@@ -152,24 +152,36 @@
           <div class="toggle-row" id="row-framewarp">
             <div class="toggle-meta">
               <span class="toggle-name">Frame Warp (Reprojection)</span>
-              <span class="toggle-desc" id="desc-framewarp">ON &middot; Instant 60+ FPS warp</span>
+              <span class="toggle-desc" id="desc-framewarp">ON &middot; Low-latency depth reprojection</span>
             </div>
-            <label class="switch">
-              <input type="checkbox" id="toggle-framewarp" checked />
-              <span class="switch-track"></span>
-            </label>
+            <div class="toggle-actions">
+              <button type="button" class="mini-reset-btn" id="btn-reset-warp" title="Reset Frame Warp settings to default (keeps toggles &amp; lower options)">Reset</button>
+              <label class="switch">
+                <input type="checkbox" id="toggle-framewarp" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
           </div>
 
           <div class="advanced-only" id="row-framegen">
             <div class="toggle-row">
               <div class="toggle-meta">
-                <span class="toggle-name">Frame Gen (Extrap)</span>
+                <span class="toggle-name">Frame Gen</span>
                 <span class="toggle-desc" id="desc-framegen">OFF &middot; 1&times; native frame cadence</span>
               </div>
-              <label class="switch">
-                <input type="checkbox" id="toggle-framegen" />
-                <span class="switch-track"></span>
-              </label>
+              <div class="toggle-actions">
+                <button type="button" class="mini-reset-btn" id="btn-reset-fg" title="Reset Frame Gen settings to default (keeps toggles &amp; lower options)">Reset</button>
+                <label class="switch">
+                  <input type="checkbox" id="toggle-framegen" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="section-label compact-top">FG Mode</div>
+            <div class="segmented two-col" role="group" aria-label="Frame Generation Mode">
+              <button type="button" class="seg-btn active" data-fg-mode="extrapolate" id="btn-fg-extrap">Extrapolation</button>
+              <button type="button" class="seg-btn" data-fg-mode="interpolate" id="btn-fg-interp">Interpolation</button>
             </div>
 
             <div class="slider-header compact">
@@ -218,9 +230,9 @@
 
           <div class="slider-header">
             <label for="slider-latency">Engine Pipeline Latency</label>
-            <span class="slider-val" id="label-latency">51 ms</span>
+            <span class="slider-val" id="label-latency">67 ms</span>
           </div>
-          <input type="range" id="slider-latency" min="0" max="200" step="1" value="51" />
+          <input type="range" id="slider-latency" min="0" max="200" step="1" value="67" />
           <div class="slider-ticks">
             <span>0 ms</span>
             <span>90 ms</span>
@@ -288,7 +300,7 @@
                 <span class="slider-val" id="label-horizon">90 ms</span>
               </div>
             </div>
-            <input type="range" id="slider-horizon" min="0" max="300" step="0.1" value="67.7" />
+            <input type="range" id="slider-horizon" min="0" max="300" step="0.1" value="83.7" />
 
             <div class="section-label compact-top">Prediction Model</div>
             <div class="segmented two-col" role="group" aria-label="Prediction Model">
@@ -397,23 +409,34 @@
                 <span class="switch-track"></span>
               </label>
             </div>
+
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">Screen-Space Reflections</span>
+                <span class="toggle-desc" id="desc-ssr">OFF &middot; Matte floor</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-ssr" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
           </div>
         </section>
 
         <!-- Camera & Aim Training Controls -->
         <section class="control-section">
-          <div class="advanced-only">
-            <div class="toggle-row">
-              <div class="toggle-meta">
-                <span class="toggle-name">Auto-Sweep Camera</span>
-                <span class="toggle-desc">Sinusoidal parallax pan &amp; orbit</span>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="toggle-autosweep" checked />
-                <span class="switch-track"></span>
-              </label>
+          <div class="toggle-row">
+            <div class="toggle-meta">
+              <span class="toggle-name">Auto-Sweep Camera</span>
+              <span class="toggle-desc">Sinusoidal parallax pan &amp; orbit</span>
             </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-autosweep" checked />
+              <span class="switch-track"></span>
+            </label>
+          </div>
 
+          <div class="advanced-only">
             <div class="toggle-row">
               <div class="toggle-meta">
                 <span class="toggle-name">Moving Targets</span>
@@ -537,10 +560,10 @@
   </div>
 
   <script src="vendor/three.min.js"></script>
-  <script src="js/shaders.js?v=2"></script>
+  <script src="js/shaders.js?v=15"></script>
   <script src="js/scene.js?v=2"></script>
   <script src="js/cameraController.js?v=8"></script>
-  <script src="js/pipeline.js?v=11"></script>
-  <script src="js/main.js?v=11"></script>
+  <script src="js/pipeline.js?v=15"></script>
+  <script src="js/main.js?v=16"></script>
 </body>
 </html>
