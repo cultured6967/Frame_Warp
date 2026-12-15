@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Frame Warp — Depth Reprojection &amp; Asynchronous Timewarp Demo</title>
-  <link rel="stylesheet" href="styles.css?v=4" />
+  <link rel="stylesheet" href="styles.css?v=6" />
 </head>
 <body>
   <div id="viewport-root">
@@ -48,8 +48,8 @@
           <span class="metric-value" id="val-latency">90 ms</span>
         </div>
         <div class="metric">
-          <span class="metric-label">Prediction Offset</span>
-          <span class="metric-value" id="val-pred-offset">0 ms (OFF)</span>
+          <span class="metric-label">Inpainting</span>
+          <span class="metric-value" id="val-inpaint-status">OFF</span>
         </div>
       </div>
 
@@ -199,6 +199,23 @@
           </div>
 
           <div class="advanced-only">
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">Auto-Disengage Warp</span>
+                <span class="toggle-desc" id="desc-auto-disengage">OFF &middot; Ignore edge void tolerance</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-auto-disengage" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="slider-header compact">
+              <label for="slider-edge-tolerance">Edge Void Tolerance</label>
+              <span class="slider-val" id="label-edge-tolerance">25%</span>
+            </div>
+            <input type="range" id="slider-edge-tolerance" min="5" max="60" step="1" value="25" />
+
             <div class="toggle-row" id="row-predictive">
               <div class="toggle-meta">
                 <span class="toggle-name">Predictive Input (Camera)</span>
@@ -467,7 +484,7 @@
   <script src="js/shaders.js?v=2"></script>
   <script src="js/scene.js?v=2"></script>
   <script src="js/cameraController.js?v=2"></script>
-  <script src="js/pipeline.js?v=2"></script>
-  <script src="js/main.js?v=4"></script>
+  <script src="js/pipeline.js?v=6"></script>
+  <script src="js/main.js?v=6"></script>
 </body>
 </html>

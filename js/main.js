@@ -38,6 +38,8 @@
     var sceneBundle = FW.createParallaxScene(renderer);
     var config = {
       frameWarp: true,
+      autoDisengageWarp: false,
+      edgeVoidTolerancePct: 25,
       motionVectors: false,
       matchDisplayHz: true,
       baseFpsCap: 60,
@@ -89,6 +91,10 @@
     var elCheckAdvanced = document.getElementById('check-advanced');
     var elToggleFrameWarp = document.getElementById('toggle-framewarp');
     var elDescFrameWarp = document.getElementById('desc-framewarp');
+    var elToggleAutoDisengage = document.getElementById('toggle-auto-disengage');
+    var elDescAutoDisengage = document.getElementById('desc-auto-disengage');
+    var elSliderEdgeTolerance = document.getElementById('slider-edge-tolerance');
+    var elLabelEdgeTolerance = document.getElementById('label-edge-tolerance');
     var elToggleMotionVec = document.getElementById('toggle-motionvec');
     var elDescMotionVec = document.getElementById('desc-motionvec');
     var elSliderFpsCap = document.getElementById('slider-fps-cap');
@@ -149,7 +155,7 @@
     var elValFps = document.getElementById('val-fps');
     var elValWarpTime = document.getElementById('val-warp-time');
     var elValLatency = document.getElementById('val-latency');
-    var elValPredOffset = document.getElementById('val-pred-offset');
+    var elValInpaintStatus = document.getElementById('val-inpaint-status');
     var elValDisoccluded = document.getElementById('val-disoccluded');
     var elDisocclusionBar = document.getElementById('disocclusion-bar');
     var elDisocclusionCompare = document.getElementById('disocclusion-compare');
@@ -375,10 +381,22 @@
 
     function syncFrameWarpUI() {
       elToggleFrameWarp.checked = config.frameWarp;
-      elDescFrameWarp.textContent = config.frameWarp
-        ? 'ON · Instant 60+ FPS warp'
-        : 'OFF · Raw delayed Base Render (feel lag)';
-      elDescFrameWarp.classList.toggle('warn', !config.frameWarp);
+      if (!config.frameWarp) {
+        elDescFrameWarp.textContent = 'OFF · Raw delayed Base Render (feel lag)';
+        elDescFrameWarp.classList.add('warn');
+      } else if (pipeline.telemetry.warpAutoDisengaged) {
+        elDescFrameWarp.textContent = 'AUTO-OFF · Edge void > ' + config.edgeVoidTolerancePct + '%';
+        elDescFrameWarp.classList.add('warn');
+      } else {
+        elDescFrameWarp.textContent = 'ON · Instant 60+ FPS warp';
+        elDescFrameWarp.classList.remove('warn');
+      }
+      elToggleAutoDisengage.checked = config.autoDisengageWarp;
+      elDescAutoDisengage.textContent = config.autoDisengageWarp
+        ? 'ON · Disengage if edge void > ' + config.edgeVoidTolerancePct + '%'
+        : 'OFF · Ignore edge void tolerance';
+      elSliderEdgeTolerance.value = String(config.edgeVoidTolerancePct);
+      elLabelEdgeTolerance.textContent = config.edgeVoidTolerancePct + '%';
     }
 
     function syncMotionVecUI() {
@@ -544,6 +562,16 @@
 
     elToggleFrameWarp.addEventListener('change', function () {
       config.frameWarp = this.checked;
+      syncFrameWarpUI();
+    });
+
+    elToggleAutoDisengage.addEventListener('change', function () {
+      config.autoDisengageWarp = this.checked;
+      syncFrameWarpUI();
+    });
+
+    elSliderEdgeTolerance.addEventListener('input', function () {
+      config.edgeVoidTolerancePct = parseInt(this.value, 10);
       syncFrameWarpUI();
     });
 
@@ -905,33 +933,40 @@
         }
       }
 
-      var presentedFps = (config.viewMode === 'full' && !config.frameWarp)
+      var presentedFps = (config.viewMode === 'full' && (!config.frameWarp || t.warpAutoDisengaged))
         ? t.baseFps
         : t.displayFps;
       elValFps.textContent = presentedFps.toFixed(1);
-      if (config.viewMode === 'full' && !config.frameWarp) {
-        elValWarpTime.textContent = 'OFF';
+      if (config.viewMode === 'full' && (!config.frameWarp || t.warpAutoDisengaged)) {
+        elValWarpTime.textContent = t.warpAutoDisengaged ? 'AUTO-OFF' : 'OFF';
       } else {
         var wt = t.warpProcessMs || 0;
         var wtText = wt < 10 ? wt.toFixed(2) : wt.toFixed(1);
         elValWarpTime.textContent = wtText + ' ms (' + (t.warpTimerSource || 'CPU') + ')';
       }
+      if (config.autoDisengageWarp && config.frameWarp && config.viewMode === 'full') {
+        syncFrameWarpUI();
+      }
       elValLatency.textContent = formatMs(t.simulatedLatencyMs) + ' ms';
 
-      var splitUsesPred =
-        config.viewMode === 'split' &&
-        (config.splitLeft === MODES.PRED_VOIDS || config.splitLeft === MODES.PRED_INPAINTED ||
-         config.splitRight === MODES.PRED_VOIDS || config.splitRight === MODES.PRED_INPAINTED);
+      var leftInpaint =
+        config.splitLeft === MODES.INPAINTED || config.splitLeft === MODES.PRED_INPAINTED;
+      var rightInpaint =
+        config.splitRight === MODES.INPAINTED || config.splitRight === MODES.PRED_INPAINTED;
 
-      if (splitUsesPred) {
-        elValPredOffset.textContent = formatMs(config.predictionHorizonMs) + ' ms (Split)';
-        elValPredOffset.classList.add('emerald');
-      } else if (config.predictiveInput) {
-        elValPredOffset.textContent = formatMs(config.predictionHorizonMs) + ' ms (ON)';
-        elValPredOffset.classList.add('emerald');
+      var fillLabel = config.inpaintCloneMode === 'lastframe'
+        ? 'Last Frame'
+        : (config.inpaintCloneMode === 'mirror' ? 'Mirror' : 'Translate');
+
+      if (config.viewMode === 'split') {
+        elValInpaintStatus.textContent = (leftInpaint ? 'ON' : 'OFF') + ' | ' + (rightInpaint ? 'ON' : 'OFF');
+        elValInpaintStatus.classList.toggle('emerald', leftInpaint || rightInpaint);
+      } else if (config.viewMode === 'full' && config.frameWarp && config.inpainting) {
+        elValInpaintStatus.textContent = fillLabel + ' (ON)';
+        elValInpaintStatus.classList.add('emerald');
       } else {
-        elValPredOffset.textContent = '0 ms (OFF)';
-        elValPredOffset.classList.remove('emerald');
+        elValInpaintStatus.textContent = 'OFF';
+        elValInpaintStatus.classList.remove('emerald');
       }
 
       var pct = t.activeDisoccludedPct;

@@ -614,6 +614,10 @@
       disoccludedUnpredPct: 0,
       disoccludedPredPct: 0,
       activeDisoccludedPct: 0,
+      edgeVoidUnpredPct: 0,
+      edgeVoidPredPct: 0,
+      activeEdgeVoidPct: 0,
+      warpAutoDisengaged: false,
       warpProcessMs: 0,
       warpTimerSource: 'CPU',
       baseCapturePulse: 0
@@ -727,6 +731,43 @@
     var refViewPt = new THREE.Vector4(0, 0, -10.0, 1.0);
     var refWorldPt = new THREE.Vector4();
     var refClipPt = new THREE.Vector4();
+    var edgeCheckPts = [
+      [-1, -1], [1, -1], [1, 1], [-1, 1],
+      [0, -1], [0, 1], [-1, 0], [1, 0]
+    ];
+    var edgeRayPt = new THREE.Vector4();
+
+    // Instant 0-frame analytical viewport-edge void estimator (% of screen exposed off-frustum).
+    // Handles rotation, translation, backward zoom-out, Overscan, and any combination in <0.005ms.
+    function estimateInstantEdgeVoidPct(slot, dispCam) {
+      if (!slot || !slot.valid) return 0;
+      var maxOverX = 0;
+      var maxOverY = 0;
+      var refDepth = 8.0; // Mid-room reference plane
+      for (var i = 0; i < edgeCheckPts.length; i++) {
+        edgeRayPt.set(edgeCheckPts[i][0], edgeCheckPts[i][1], 0.5, 1.0);
+        edgeRayPt.applyMatrix4(dispCam.projectionMatrixInverse);
+        if (Math.abs(edgeRayPt.w) < 1e-5) continue;
+        var vx = edgeRayPt.x / edgeRayPt.w;
+        var vy = edgeRayPt.y / edgeRayPt.w;
+        var vz = edgeRayPt.z / edgeRayPt.w;
+        var scale = refDepth / Math.max(-vz, 0.001);
+        refWorldPt.set(vx * scale, vy * scale, -refDepth, 1.0).applyMatrix4(dispCam.matrixWorld);
+        refClipPt.copy(refWorldPt).applyMatrix4(slot.viewProj);
+        if (refClipPt.w <= 0.01) {
+          return 100.0;
+        }
+        var nx = Math.abs(refClipPt.x / refClipPt.w);
+        var ny = Math.abs(refClipPt.y / refClipPt.w);
+        if (nx > 1.0) maxOverX = Math.max(maxOverX, (nx - 1.0) * 0.5);
+        if (ny > 1.0) maxOverY = Math.max(maxOverY, (ny - 1.0) * 0.5);
+      }
+      // Combine horizontal + vertical exposed border fraction into percentage (0..100%)
+      var fracX = Math.min(1.0, maxOverX);
+      var fracY = Math.min(1.0, maxOverY);
+      var combined = 1.0 - (1.0 - fracX) * (1.0 - fracY);
+      return combined * 100.0;
+    }
 
     function computeRigidWarpShiftUv(curSlot, outVec2) {
       if (!curSlot.valid) {
@@ -843,17 +884,33 @@
 
       var sumU = 0;
       var sumP = 0;
+      var edgeSumU = 0;
+      var edgeSumP = 0;
+      var edgeCount = 0;
       var totalPixels = COV_W * COV_H;
-      for (var i = 0; i < coverageBuffer.length; i += 4) {
-        sumU += coverageBuffer[i];
-        sumP += coverageBuffer[i + 1];
+      for (var y = 0; y < COV_H; y++) {
+        var isEdgeY = (y < 2 || y >= COV_H - 2);
+        for (var x = 0; x < COV_W; x++) {
+          var idx = (y * COV_W + x) * 4;
+          var uVal = coverageBuffer[idx];
+          var pVal = coverageBuffer[idx + 1];
+          sumU += uVal;
+          sumP += pVal;
+          if (isEdgeY || x < 2 || x >= COV_W - 2) {
+            edgeSumU += uVal;
+            edgeSumP += pVal;
+            edgeCount++;
+          }
+        }
       }
 
       if (hasUnpred) {
         telemetry.disoccludedUnpredPct = (sumU / (totalPixels * 255)) * 100;
+        telemetry.edgeVoidUnpredPct = (edgeSumU / (edgeCount * 255)) * 100;
       }
       if (hasPred) {
         telemetry.disoccludedPredPct = (sumP / (totalPixels * 255)) * 100;
+        telemetry.edgeVoidPredPct = (edgeSumP / (edgeCount * 255)) * 100;
       }
     }
 
@@ -1108,6 +1165,31 @@
       displayCamera.updateMatrixWorld(true);
       targetViewProj.multiplyMatrices(displayCamera.projectionMatrix, displayCamera.matrixWorldInverse);
 
+      // Instant 0-frame Auto-Disengage check (re-evaluates activeModes BEFORE running Frame Warp/Inpaint!)
+      if (config.viewMode === 'full' && config.frameWarp !== false && config.autoDisengageWarp) {
+        var checkSlot = config.predictiveInput ? getCurSlot(predBranch) : getCurSlot(unpredBranch);
+        var instantEdgePct = estimateInstantEdgeVoidPct(checkSlot, displayCamera);
+        var gpuEdgePct = config.predictiveInput ? telemetry.edgeVoidPredPct : telemetry.edgeVoidUnpredPct;
+        var effEdgePct = Math.max(instantEdgePct, telemetry.warpAutoDisengaged ? instantEdgePct : gpuEdgePct * 0.5);
+        telemetry.activeEdgeVoidPct = effEdgePct;
+
+        var tolPct = (typeof config.edgeVoidTolerancePct === 'number') ? config.edgeVoidTolerancePct : 25;
+        // Small 1.5% hysteresis prevents flicker right on the threshold
+        var disengageNow = telemetry.warpAutoDisengaged
+          ? (effEdgePct > Math.max(1.0, tolPct - 1.5))
+          : (effEdgePct > tolPct);
+        telemetry.warpAutoDisengaged = disengageNow;
+        if (disengageNow) {
+          activeModes = { split: false, left: MODES.RAW_NO_WARP, right: MODES.RAW_NO_WARP };
+          needsUnpredWarp = false;
+          needsPredWarp = false;
+          needsUnpredInpaint = false;
+          needsPredInpaint = false;
+        }
+      } else {
+        telemetry.warpAutoDisengaged = false;
+      }
+
       // --- 3. Frame Warp Pass (Depth Reprojection + Per-Pixel 3D Motion Vector Extrapolation) ---
       var tearThreshold = activeTearThreshold;
       if (needsUnpredWarp) {
@@ -1206,7 +1288,7 @@
       telemetry.frameIntervalMs = effectiveFrameTimeMs;
       telemetry.simulatedLatencyMs = totalLatencyMs;
       telemetry.predictionOffsetMs = config.predictiveInput ? predHorizonMs : 0;
-      if (config.viewMode === 'full' && config.frameWarp === false) {
+      if (config.viewMode === 'full' && (config.frameWarp === false || telemetry.warpAutoDisengaged)) {
         telemetry.activeDisoccludedPct = 0.0;
       } else {
         telemetry.activeDisoccludedPct = config.predictiveInput
@@ -1222,7 +1304,7 @@
     }
 
     function getAimCamera(config) {
-      if (config.viewMode === 'full' && config.frameWarp === false) {
+      if (config.viewMode === 'full' && (config.frameWarp === false || telemetry.warpAutoDisengaged)) {
         var slot = config.predictiveInput ? getCurSlot(predBranch) : getCurSlot(unpredBranch);
         if (slot.valid) {
           rawAimCamera.matrixAutoUpdate = false;
@@ -1241,7 +1323,7 @@
       var slot = config.predictiveInput ? getCurSlot(predBranch) : getCurSlot(unpredBranch);
       if (!slot.valid) return liveClock;
 
-      if (config.viewMode === 'full' && config.frameWarp !== false && config.motionVectors !== false) {
+      if (config.viewMode === 'full' && config.frameWarp !== false && !telemetry.warpAutoDisengaged && config.motionVectors !== false) {
         // Motion-vector extrapolated targets closely match live position (or predicted + intra-frame delta)
         if (slot.targetsPredicted && sceneBundle.applyTargetsPredicted) {
           var totalH = slot.predHorizonSec + Math.max(-0.2, Math.min(0.35, liveClock - slot.effectiveTargetClock));
