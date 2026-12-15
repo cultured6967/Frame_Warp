@@ -181,14 +181,24 @@
     var hasValidGpuTimer = false;
     var gpuWarpMsEma = 0;
     var cpuWarpMsEma = 0;
+    var lastDisocclusionReadMs = -9999;
 
-    function pollGpuTimerQueries() {
+    function pollGpuTimerQueries(nowMs) {
       if (!timerExt || pendingGpuQueries.length === 0) return;
       var disjoint = glCtx.getParameter(timerExt.GPU_DISJOINT_EXT);
       while (pendingGpuQueries.length > 0) {
-        var q = pendingGpuQueries[0];
+        var entry = pendingGpuQueries[0];
+        var q = entry.query;
         var available = glCtx.getQueryParameter(q, glCtx.QUERY_RESULT_AVAILABLE);
-        if (!available) break;
+        if (!available) {
+          // Expire stale queries (> 1000 ms) so experimental ANGLE builds cannot wedge the queue
+          if ((nowMs - entry.createdAt) > 1000) {
+            pendingGpuQueries.shift();
+            glCtx.deleteQuery(q);
+            continue;
+          }
+          break;
+        }
         pendingGpuQueries.shift();
         if (!disjoint) {
           var ns = glCtx.getQueryParameter(q, glCtx.QUERY_RESULT);
@@ -209,8 +219,9 @@
       depthTex.magFilter = THREE.NearestFilter;
       depthTex.generateMipmaps = false;
 
+      // Pure SDR 0-1 scene color uses RGBA8 (half VRAM & bandwidth; full depth precision is in depthTex)
       return new THREE.WebGLRenderTarget(w, h, {
-        type: colorBufferType,
+        type: THREE.UnsignedByteType,
         format: THREE.RGBAFormat,
         minFilter: THREE.LinearFilter,
         magFilter: THREE.LinearFilter,
@@ -220,9 +231,9 @@
       });
     }
 
-    function createNearestTarget(w, h, withDepth) {
+    function createNearestTarget(w, h, withDepth, texType) {
       return new THREE.WebGLRenderTarget(w, h, {
-        type: colorBufferType,
+        type: texType || colorBufferType,
         format: THREE.RGBAFormat,
         minFilter: THREE.NearestFilter,
         magFilter: THREE.NearestFilter,
@@ -267,7 +278,7 @@
       targets.velPred0 = createNearestTarget(baseW, baseH, true);
       targets.velPred1 = createNearestTarget(baseW, baseH, true);
       targets.ssrScratch = new THREE.WebGLRenderTarget(baseW, baseH, {
-        type: colorBufferType,
+        type: THREE.UnsignedByteType,
         format: THREE.RGBAFormat,
         minFilter: THREE.LinearFilter,
         magFilter: THREE.LinearFilter,
@@ -317,14 +328,14 @@
       targets.jfaPong = createNearestTarget(jfaW, jfaH, false);
       targets.groundTruth = createBaseTarget(renderW, renderH);
       targets.ssrGtScratch = new THREE.WebGLRenderTarget(renderW, renderH, {
-        type: colorBufferType,
+        type: THREE.UnsignedByteType,
         format: THREE.RGBAFormat,
         minFilter: THREE.LinearFilter,
         magFilter: THREE.LinearFilter,
         depthBuffer: false,
         stencilBuffer: false
       });
-      targets.weaponOverlay = createNearestTarget(renderW, renderH, true);
+      targets.weaponOverlay = createNearestTarget(renderW, renderH, true, THREE.UnsignedByteType);
       // Linear-filtered sRGB + Luma target for post-process FXAA 3.11
       targets.aaComposite = new THREE.WebGLRenderTarget(renderW, renderH, {
         type: THREE.UnsignedByteType,
@@ -1332,10 +1343,14 @@
       }
 
       // --- 2. Update Current Display Camera Pose (60+ FPS) & Time the Full Frame Warp + Inpaint Stage ---
-      pollGpuTimerQueries();
+      var wantDisocclusionRead =
+        (nowMs - lastDisocclusionReadMs >= 200) &&
+        !(config.viewMode === 'full' && config.frameWarp === false);
+
+      pollGpuTimerQueries(nowMs);
       var activeWarpQuery = null;
       var warpCpuStart = performance.now();
-      if (isFgOutputTick && timerExt && pendingGpuQueries.length < 4) {
+      if (isFgOutputTick && !wantDisocclusionRead && timerExt && pendingGpuQueries.length < 4) {
         activeWarpQuery = glCtx.createQuery();
         glCtx.beginQuery(timerExt.TIME_ELAPSED_EXT, activeWarpQuery);
       }
@@ -1565,7 +1580,7 @@
       // Finish timing the full input-to-Frame-Warp+Inpaint+Composite stage (before GPU readback)
       if (activeWarpQuery) {
         glCtx.endQuery(timerExt.TIME_ELAPSED_EXT);
-        pendingGpuQueries.push(activeWarpQuery);
+        pendingGpuQueries.push({ query: activeWarpQuery, createdAt: nowMs });
       }
       if (isFgOutputTick) {
         var warpCpuElapsed = performance.now() - warpCpuStart;
@@ -1574,8 +1589,9 @@
       telemetry.warpProcessMs = hasValidGpuTimer ? gpuWarpMsEma : cpuWarpMsEma;
       telemetry.warpTimerSource = hasValidGpuTimer ? 'GPU' : 'CPU';
 
-      // --- 6. Periodic GPU Disoccluded Pixel % Readback (every 4th frame, outside warp timer!) ---
-      if (frameCounter % 4 === 0) {
+      // --- 6. Time-Throttled GPU Disoccluded Pixel % Readback (~5 Hz, never colliding with GPU timer queries) ---
+      if (wantDisocclusionRead && (needsUnpredWarp || needsPredWarp)) {
+        lastDisocclusionReadMs = nowMs;
         measureDisocclusion(needsUnpredWarp, needsPredWarp);
       }
 

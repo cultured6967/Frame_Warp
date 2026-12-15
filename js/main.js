@@ -34,6 +34,36 @@
     renderer.autoClear = false;
     renderer.setClearColor(0x0c1320, 1.0);
 
+    var contextLost = false;
+    var contextLostBanner = null;
+    canvas.addEventListener('webglcontextlost', function (e) {
+      e.preventDefault();
+      contextLost = true;
+      if (!contextLostBanner) {
+        contextLostBanner = document.createElement('div');
+        contextLostBanner.style.cssText =
+          'position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;' +
+          'background:rgba(8,13,24,0.88);color:#e6f0ff;font-family:system-ui,sans-serif;text-align:center;padding:24px;';
+        contextLostBanner.innerHTML =
+          '<div style="max-width:420px;background:#10192b;border:1px solid rgba(56,189,248,0.35);border-radius:12px;padding:22px 26px;">' +
+          '<h3 style="margin:0 0 8px;color:#38bdf8;">WebGL Context Lost</h3>' +
+          '<p style="margin:0 0 14px;font-size:13px;line-height:1.5;color:#b8c7de;">The browser GPU process reset the WebGL2 context. Waiting for automatic restore, or click reload.</p>' +
+          '<button type="button" onclick="location.reload()" style="padding:8px 16px;border-radius:8px;border:1px solid #38bdf8;background:rgba(56,189,248,0.18);color:#e6f0ff;cursor:pointer;font-weight:600;">Reload Demo</button>' +
+          '</div>';
+        document.body.appendChild(contextLostBanner);
+      }
+      contextLostBanner.style.display = 'flex';
+    }, false);
+
+    canvas.addEventListener('webglcontextrestored', function () {
+      contextLost = false;
+      if (contextLostBanner) {
+        contextLostBanner.style.display = 'none';
+      }
+      pipeline.resize(window.innerWidth, window.innerHeight);
+      pipeline.forceBaseCapture();
+    }, false);
+
     // Build 3D scene, camera controller, and dual-rate reprojection pipeline
     var sceneBundle = FW.createParallaxScene(renderer);
     var config = {
@@ -1197,6 +1227,7 @@
 
     function animate(nowMs) {
       requestAnimationFrame(animate);
+      if (contextLost) return;
       var dt = Math.min(0.05, Math.max(0.001, (nowMs - prevTimeMs) * 0.001));
       prevTimeMs = nowMs;
 
