@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Frame Warp — Depth Reprojection &amp; Asynchronous Timewarp Demo</title>
-  <link rel="stylesheet" href="styles.css?v=12" />
+  <link rel="stylesheet" href="styles.css?v=17" />
 </head>
 <body>
   <div id="viewport-root">
@@ -44,9 +44,10 @@
           <span class="metric-label">Warp + Inpaint</span>
           <span class="metric-value amber" id="val-warp-time">0.0 ms</span>
         </div>
-        <div class="metric" title="Simulated pipeline delay (Base Render frame time + Engine Pipeline Latency)">
+        <div class="metric" title="Simulated pipeline delay (Base Render frame time + Engine Pipeline Latency + Interpolation FG holdback)">
           <span class="metric-label">Sim. Latency</span>
           <span class="metric-value" id="val-latency">90 ms</span>
+          <span class="metric-sub hidden" id="val-latency-sub"></span>
         </div>
         <div class="metric">
           <span class="metric-label">Inpainting</span>
@@ -242,6 +243,28 @@
           <div class="advanced-only">
             <div class="toggle-row">
               <div class="toggle-meta">
+                <span class="toggle-name">FPS Fluctuation</span>
+                <span class="toggle-desc" id="desc-fps-fluct">OFF &middot; Flat locked base frame pacing</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-fps-fluct" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="slider-header compact">
+              <label for="slider-fps-fluct">Fluctuation Profile</label>
+              <span class="slider-val" id="label-fps-fluct">Normal</span>
+            </div>
+            <input type="range" id="slider-fps-fluct" min="1" max="5" step="1" value="1" />
+            <div class="slider-ticks">
+              <span>Normal</span>
+              <span>Uneven</span>
+              <span>Stutter Struggle</span>
+            </div>
+
+            <div class="toggle-row">
+              <div class="toggle-meta">
                 <span class="toggle-name">Auto-Disengage Warp</span>
                 <span class="toggle-desc" id="desc-auto-disengage">OFF &middot; Ignore edge void tolerance</span>
               </div>
@@ -420,6 +443,17 @@
                 <span class="switch-track"></span>
               </label>
             </div>
+
+            <div class="toggle-row">
+              <div class="toggle-meta">
+                <span class="toggle-name">Low-Latency Canvas</span>
+                <span class="toggle-desc" id="desc-desync">ON &middot; desynchronized active (reloads)</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggle-desync" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
           </div>
         </section>
 
@@ -432,6 +466,17 @@
             </div>
             <label class="switch">
               <input type="checkbox" id="toggle-autosweep" checked />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div class="toggle-meta">
+              <span class="toggle-name">Latency Dot</span>
+              <span class="toggle-desc">Live input ghost dot vs. displayed frame</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="toggle-latency-dot" />
               <span class="switch-track"></span>
             </label>
           </div>
@@ -557,13 +602,18 @@
       </svg>
       <div id="hit-callout" class="hidden">HIT</div>
     </div>
+    <svg id="latency-overlay" class="hidden" aria-hidden="true">
+      <line id="lat-tether" x1="0" y1="0" x2="0" y2="0" />
+      <circle id="lat-ring" cx="0" cy="0" r="10.5" />
+      <circle id="lat-dot" cx="0" cy="0" r="8.8" />
+    </svg>
   </div>
 
   <script src="vendor/three.min.js"></script>
   <script src="js/shaders.js?v=15"></script>
   <script src="js/scene.js?v=2"></script>
   <script src="js/cameraController.js?v=8"></script>
-  <script src="js/pipeline.js?v=16"></script>
-  <script src="js/main.js?v=17"></script>
+  <script src="js/pipeline.js?v=20"></script>
+  <script src="js/main.js?v=23"></script>
 </body>
 </html>

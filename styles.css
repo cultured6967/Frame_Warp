@@ -273,9 +273,9 @@ body {
   right: 16px;
   width: 318px;
   max-height: calc(100vh - 32px);
-  overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(145, 195, 255, 0.25) transparent;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .panel-header {
@@ -284,6 +284,7 @@ body {
   justify-content: space-between;
   padding: 12px 15px;
   border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
 }
 
 .panel-title {
@@ -320,6 +321,16 @@ body {
   display: flex;
   flex-direction: column;
   gap: 13px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(145, 195, 255, 0.25) transparent;
+}
+
+#control-panel.collapsed {
+  width: auto;
+  border-radius: 10px;
 }
 
 #control-panel.collapsed #panel-body {
@@ -327,7 +338,18 @@ body {
 }
 
 #control-panel.collapsed .panel-header {
+  padding: 6px;
   border-bottom: none;
+}
+
+#control-panel.collapsed .panel-title {
+  display: none;
+}
+
+#control-panel.collapsed #btn-collapse {
+  width: 30px;
+  height: 30px;
+  color: var(--text-primary);
 }
 
 .control-section {
@@ -1049,4 +1071,39 @@ input[type="range"]::-moz-range-thumb {
   #control-panel {
     width: 270px;
   }
+}
+
+/* Live Input Latency Dot Overlay */
+#latency-overlay {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 9;
+}
+
+#latency-overlay.hidden {
+  display: none;
+}
+
+#lat-tether {
+  stroke: rgba(255, 26, 36, 0.95);
+  stroke-width: 2.6;
+  stroke-dasharray: 5 3;
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.95));
+}
+
+#lat-ring {
+  fill: none;
+  stroke: #ffffff;
+  stroke-width: 2.2;
+  filter: drop-shadow(0 0 2.5px rgba(0, 0, 0, 0.95));
+}
+
+#lat-dot {
+  fill: #ff1a24;
+  stroke: #000000;
+  stroke-width: 2;
+  filter: drop-shadow(0 0 6px rgba(255, 26, 36, 0.95));
 }

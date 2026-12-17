@@ -16,10 +16,31 @@
 
   function init() {
     var canvas = document.getElementById('gl-canvas');
+    var desyncRequested = true;
+    try {
+      if (window.localStorage) {
+        desyncRequested = (window.localStorage.getItem('frameWarp_desyncCanvas') !== '0');
+      }
+    } catch (e) {}
+    var desyncActive = false;
     var renderer;
     try {
+      var ctxAttrs = {
+        antialias: false,
+        alpha: false,
+        depth: true,
+        stencil: false,
+        powerPreference: 'high-performance',
+        desynchronized: desyncRequested
+      };
+      var glContext = canvas.getContext('webgl2', ctxAttrs) || canvas.getContext('webgl', ctxAttrs);
+      if (glContext && glContext.getContextAttributes) {
+        var actualAttrs = glContext.getContextAttributes();
+        desyncActive = !!(actualAttrs && actualAttrs.desynchronized);
+      }
       renderer = new THREE.WebGLRenderer({
         canvas: canvas,
+        context: glContext || undefined,
         antialias: false,
         powerPreference: 'high-performance',
         alpha: false
@@ -76,6 +97,8 @@
       motionVectors: false,
       matchDisplayHz: true,
       baseFpsCap: 60,
+      fpsFluctuation: false,
+      fpsFluctuationLevel: 1, // 1..5 (Normal .. Stutter Struggle)
       engineLatencyMs: 67,
       predictiveInput: false,
       predictiveOvershootGuard: true,
@@ -102,6 +125,7 @@
       targetRandom: true,
       rotatingObjects: true,
       crosshair: true,
+      latencyDot: false,
       showWeapon: false,
       viewMode: 'full', // 'full' | 'split' | 'depth'
       advancedOptions: false,
@@ -146,6 +170,10 @@
     var elTickFpsMax = document.getElementById('tick-fps-max');
     var elSliderLatency = document.getElementById('slider-latency');
     var elLabelLatency = document.getElementById('label-latency');
+    var elToggleFpsFluct = document.getElementById('toggle-fps-fluct');
+    var elDescFpsFluct = document.getElementById('desc-fps-fluct');
+    var elSliderFpsFluct = document.getElementById('slider-fps-fluct');
+    var elLabelFpsFluct = document.getElementById('label-fps-fluct');
     var elTogglePredictive = document.getElementById('toggle-predictive');
     var elDescPredictive = document.getElementById('desc-predictive');
     var elToggleOvershoot = document.getElementById('toggle-overshoot');
@@ -174,6 +202,8 @@
     var elDescAntialias = document.getElementById('desc-antialias');
     var elToggleSsr = document.getElementById('toggle-ssr');
     var elDescSsr = document.getElementById('desc-ssr');
+    var elToggleDesync = document.getElementById('toggle-desync');
+    var elDescDesync = document.getElementById('desc-desync');
     var elToggleAutoSweep = document.getElementById('toggle-autosweep');
     var elToggleTargets = document.getElementById('toggle-targets');
     var elSliderTargetScale = document.getElementById('slider-target-scale');
@@ -186,6 +216,12 @@
     var elToggleRotatingObj = document.getElementById('toggle-rotating-obj');
     var elDescRotatingObj = document.getElementById('desc-rotating-obj');
     var elToggleCrosshair = document.getElementById('toggle-crosshair');
+    var elToggleLatencyDot = document.getElementById('toggle-latency-dot');
+    var elLatencyOverlay = document.getElementById('latency-overlay');
+    var elLatTether = document.getElementById('lat-tether');
+    var elLatRing = document.getElementById('lat-ring');
+    var elLatDot = document.getElementById('lat-dot');
+    var latOffsetNdc = { x: 0, y: 0 };
     var elToggleWeapon = document.getElementById('toggle-weapon');
     var elBtnPointerLock = document.getElementById('btn-pointer-lock');
     var elBtnResetCam = document.getElementById('btn-reset-cam');
@@ -204,6 +240,7 @@
     var elValFpsSub = document.getElementById('val-fps-sub');
     var elValWarpTime = document.getElementById('val-warp-time');
     var elValLatency = document.getElementById('val-latency');
+    var elValLatencySub = document.getElementById('val-latency-sub');
     var elValInpaintStatus = document.getElementById('val-inpaint-status');
     var elValDisoccluded = document.getElementById('val-disoccluded');
     var elDisocclusionBar = document.getElementById('disocclusion-bar');
@@ -532,6 +569,10 @@
       if (!config.crosshair) {
         elCrosshair.classList.remove('on-target');
       }
+      if (elToggleLatencyDot && elLatencyOverlay) {
+        elToggleLatencyDot.checked = config.latencyDot;
+        elLatencyOverlay.classList.toggle('hidden', !config.latencyDot);
+      }
     }
 
     function syncWeaponUI() {
@@ -558,6 +599,16 @@
       elDescSsr.textContent = config.ssr
         ? 'ON · Glossy floor raymarch (Base pass)'
         : 'OFF · Matte floor';
+      if (elToggleDesync && elDescDesync) {
+        elToggleDesync.checked = desyncRequested;
+        if (desyncRequested) {
+          elDescDesync.textContent = desyncActive
+            ? 'ON · desynchronized active (reloads)'
+            : 'ON · Requested (browser ignored hint)';
+        } else {
+          elDescDesync.textContent = 'OFF · Standard compositor (reloads)';
+        }
+      }
     }
 
     function syncInpaintingUI() {
@@ -626,10 +677,31 @@
         : config.baseFpsCap + ' FPS';
     }
 
+    var FPS_FLUCT_META = [
+      null,
+      { label: 'Normal',           desc: 'ON · Gentle ±10% organic fluctuation' },
+      { label: 'Mild',             desc: 'ON · ±14% drift + rare micro-hitches' },
+      { label: 'Uneven',           desc: 'ON · ±16% drift + occasional 50% dips' },
+      { label: 'Rough',            desc: 'ON · ±18% drift + frequent 65-70% stutters' },
+      { label: 'Stutter Struggle', desc: 'ON · ±20% drift + severe ~80% stutter dips' }
+    ];
+
+    function syncFpsFluctUI() {
+      var lvl = Math.max(1, Math.min(5, Math.round(config.fpsFluctuationLevel || 1)));
+      var meta = FPS_FLUCT_META[lvl];
+      elToggleFpsFluct.checked = config.fpsFluctuation;
+      elSliderFpsFluct.value = String(lvl);
+      elLabelFpsFluct.textContent = meta.label;
+      elDescFpsFluct.textContent = config.fpsFluctuation
+        ? meta.desc
+        : 'OFF · Flat locked base frame pacing';
+    }
+
     function syncLatencyUI() {
       elSliderLatency.value = String(config.engineLatencyMs);
       elLabelLatency.textContent = config.engineLatencyMs + ' ms';
       syncFpsSliderBounds(pipeline.telemetry.detectedDisplayHz || 60);
+      syncFpsFluctUI();
       syncFrameWarpUI();
       if (config.matchLatency) {
         config.predictionHorizonMs = getTotalLatencyMs();
@@ -696,6 +768,14 @@
       syncPredictiveUI();
       syncInpaintingUI();
       pipeline.forceBaseCapture();
+      if (!desyncRequested) {
+        try {
+          if (window.localStorage) {
+            window.localStorage.setItem('frameWarp_desyncCanvas', '1');
+          }
+        } catch (e) {}
+        window.location.reload();
+      }
     }
 
     elBtnResetWarp.addEventListener('click', function () {
@@ -810,6 +890,19 @@
       config.engineLatencyMs = parseInt(this.value, 10);
       syncLatencyUI();
       pipeline.forceBaseCapture();
+    });
+
+    elToggleFpsFluct.addEventListener('change', function () {
+      config.fpsFluctuation = this.checked;
+      syncFpsFluctUI();
+    });
+
+    elSliderFpsFluct.addEventListener('input', function () {
+      config.fpsFluctuationLevel = parseInt(this.value, 10);
+      if (!config.fpsFluctuation) {
+        config.fpsFluctuation = true;
+      }
+      syncFpsFluctUI();
     });
 
     elTogglePredictive.addEventListener('change', function () {
@@ -936,6 +1029,17 @@
       pipeline.forceBaseCapture();
     });
 
+    if (elToggleDesync) {
+      elToggleDesync.addEventListener('change', function () {
+        try {
+          if (window.localStorage) {
+            window.localStorage.setItem('frameWarp_desyncCanvas', this.checked ? '1' : '0');
+          }
+        } catch (e) {}
+        window.location.reload();
+      });
+    }
+
     elToggleAutoSweep.addEventListener('change', function () {
       cameraController.setAutoSweep(this.checked);
       updateCameraStatusPill(this.checked, cameraController.state.fpsMode);
@@ -987,6 +1091,13 @@
       syncCrosshairUI();
     });
 
+    if (elToggleLatencyDot) {
+      elToggleLatencyDot.addEventListener('change', function () {
+        config.latencyDot = this.checked;
+        syncCrosshairUI();
+      });
+    }
+
     elToggleWeapon.addEventListener('change', function () {
       config.showWeapon = this.checked;
       syncWeaponUI();
@@ -1009,9 +1120,15 @@
       pipeline.forceBaseCapture();
     });
 
+    var GEAR_ICON_SVG =
+      '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<circle cx="12" cy="12" r="3"></circle>' +
+      '<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>' +
+      '</svg>';
+
     elBtnCollapse.addEventListener('click', function () {
       var collapsed = elControlPanel.classList.toggle('collapsed');
-      elBtnCollapse.innerHTML = collapsed ? '+' : '&minus;';
+      elBtnCollapse.innerHTML = collapsed ? GEAR_ICON_SVG : '&minus;';
     });
 
     elBtnHudCollapse.addEventListener('click', function () {
@@ -1179,7 +1296,34 @@
       if (config.autoDisengageWarp && config.frameWarp && config.viewMode === 'full') {
         syncFrameWarpUI();
       }
-      elValLatency.textContent = formatMs(t.simulatedLatencyMs) + ' ms';
+      var baseLatStr = formatMs(t.simulatedLatencyMs);
+      if (config.viewMode !== 'full') {
+        elValLatency.textContent = baseLatStr + ' ms';
+        elValLatencySub.classList.add('hidden');
+      } else if (t.interpHoldMode === 'classic') {
+        elValLatency.textContent = formatMs(t.simulatedLatencyMs + t.interpHoldbackMs) + ' ms';
+        elValLatencySub.textContent = baseLatStr + ' + ' + formatMs(t.interpHoldbackMs) + ' hold';
+        elValLatencySub.classList.remove('hidden');
+      } else if (t.interpHoldMode === 'postwarp') {
+        elValLatency.textContent = formatMs(t.interpHoldbackMs) + ' ms';
+        elValLatencySub.textContent = 'FG hold (base ' + baseLatStr + ')';
+        elValLatencySub.classList.remove('hidden');
+      } else if (t.interpHoldMode === 'predictive') {
+        elValLatency.textContent = '0 ms';
+        elValLatencySub.textContent = 'pred (base ' + baseLatStr + ')';
+        elValLatencySub.classList.remove('hidden');
+      } else if (config.frameGen && config.frameGenMode !== 'interpolate') {
+        elValLatency.textContent = '0 ms';
+        elValLatencySub.textContent = 'extrap (base ' + baseLatStr + ')';
+        elValLatencySub.classList.remove('hidden');
+      } else if (config.frameWarp && !t.warpAutoDisengaged) {
+        elValLatency.textContent = '0 ms';
+        elValLatencySub.textContent = 'warped (base ' + baseLatStr + ')';
+        elValLatencySub.classList.remove('hidden');
+      } else {
+        elValLatency.textContent = baseLatStr + ' ms';
+        elValLatencySub.classList.add('hidden');
+      }
 
       var leftInpaint =
         config.splitLeft === MODES.INPAINTED || config.splitLeft === MODES.PRED_INPAINTED;
@@ -1228,7 +1372,7 @@
     function animate(nowMs) {
       requestAnimationFrame(animate);
       if (contextLost) return;
-      var dt = Math.min(0.05, Math.max(0.001, (nowMs - prevTimeMs) * 0.001));
+      var dt = Math.min(0.05, Math.max(0.0001, (nowMs - prevTimeMs) * 0.001));
       prevTimeMs = nowMs;
 
       cameraController.update(dt, nowMs);
@@ -1249,6 +1393,21 @@
         elCrosshair.classList.toggle('on-target', onTarget);
       } else {
         elCrosshair.classList.remove('on-target');
+      }
+      if (config.latencyDot && elLatencyOverlay && pipeline.getLiveLatencyOffsetNdc) {
+        pipeline.getLiveLatencyOffsetNdc(config, latOffsetNdc);
+        var cx = window.innerWidth * 0.5;
+        var cy = window.innerHeight * 0.5;
+        var dx = cx + latOffsetNdc.x * cx;
+        var dy = cy - latOffsetNdc.y * cy;
+        elLatTether.setAttribute('x1', cx.toFixed(1));
+        elLatTether.setAttribute('y1', cy.toFixed(1));
+        elLatTether.setAttribute('x2', dx.toFixed(1));
+        elLatTether.setAttribute('y2', dy.toFixed(1));
+        elLatRing.setAttribute('cx', dx.toFixed(1));
+        elLatRing.setAttribute('cy', dy.toFixed(1));
+        elLatDot.setAttribute('cx', dx.toFixed(1));
+        elLatDot.setAttribute('cy', dy.toFixed(1));
       }
       updateTelemetryHUD(nowMs);
     }
