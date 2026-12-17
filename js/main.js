@@ -1297,27 +1297,28 @@
         syncFrameWarpUI();
       }
       var baseLatStr = formatMs(t.simulatedLatencyMs);
+      var warpMs = t.warpProcessMs || 0;
       if (config.viewMode !== 'full') {
         elValLatency.textContent = baseLatStr + ' ms';
         elValLatencySub.classList.add('hidden');
       } else if (t.interpHoldMode === 'classic') {
-        elValLatency.textContent = formatMs(t.simulatedLatencyMs + t.interpHoldbackMs) + ' ms';
+        elValLatency.textContent = formatMs(t.simulatedLatencyMs + t.interpHoldbackMs + warpMs) + ' ms';
         elValLatencySub.textContent = baseLatStr + ' + ' + formatMs(t.interpHoldbackMs) + ' hold';
         elValLatencySub.classList.remove('hidden');
       } else if (t.interpHoldMode === 'postwarp') {
-        elValLatency.textContent = formatMs(t.interpHoldbackMs) + ' ms';
+        elValLatency.textContent = formatMs(t.interpHoldbackMs + warpMs) + ' ms';
         elValLatencySub.textContent = 'FG hold (base ' + baseLatStr + ')';
         elValLatencySub.classList.remove('hidden');
       } else if (t.interpHoldMode === 'predictive') {
-        elValLatency.textContent = '0 ms';
+        elValLatency.textContent = (warpMs < 10 ? warpMs.toFixed(2) : warpMs.toFixed(1)) + ' ms';
         elValLatencySub.textContent = 'pred (base ' + baseLatStr + ')';
         elValLatencySub.classList.remove('hidden');
       } else if (config.frameGen && config.frameGenMode !== 'interpolate') {
-        elValLatency.textContent = '0 ms';
+        elValLatency.textContent = (warpMs < 10 ? warpMs.toFixed(2) : warpMs.toFixed(1)) + ' ms';
         elValLatencySub.textContent = 'extrap (base ' + baseLatStr + ')';
         elValLatencySub.classList.remove('hidden');
       } else if (config.frameWarp && !t.warpAutoDisengaged) {
-        elValLatency.textContent = '0 ms';
+        elValLatency.textContent = (warpMs < 10 ? warpMs.toFixed(2) : warpMs.toFixed(1)) + ' ms';
         elValLatencySub.textContent = 'warped (base ' + baseLatStr + ')';
         elValLatencySub.classList.remove('hidden');
       } else {
