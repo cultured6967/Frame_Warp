@@ -569,7 +569,10 @@
         uDepthUsePred: { value: 0 },
         uResolution: { value: new THREE.Vector2(renderW, renderH) },
         uNear: { value: NEAR },
-        uFar: { value: FAR }
+        uFar: { value: FAR },
+        uShowLatencyDot: { value: 0.0 },
+        uLatencyDotPos: { value: new THREE.Vector2(renderW * 0.5, renderH * 0.5) },
+        uDpr: { value: 1.0 }
       },
       depthTest: false,
       depthWrite: false
@@ -709,6 +712,8 @@
     var fgExtrapPos = new THREE.Vector3();
     var fgHeldActive = false;
     var fgHeldTargetClock = 0;
+    var currentDpr = 1.0;
+    var latDotNdcTmp = { x: 0, y: 0 };
 
     var STANDARD_HZ = [24, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 160, 165, 180, 240, 300, 360];
 
@@ -804,6 +809,7 @@
 
     function resize(cssWidth, cssHeight) {
       var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      currentDpr = dpr;
       renderer.setPixelRatio(dpr);
       renderer.setSize(cssWidth, cssHeight, false);
 
@@ -1202,9 +1208,9 @@
       var fgMode = config.frameGenMode || 'extrapolate'; // 'extrapolate' | 'interpolate'
       var fgInterp = fgEnabled && fgMode === 'interpolate';
       var fgMult = fgEnabled ? Math.max(2, Math.min(8, Math.round(config.frameGenMult || 2))) : 1;
-      // Extrapolation FG predicts 1/2 the jump; Interpolation FG predicts the full jump so curSlot
-      // brackets ahead of displayCamera while prevSlot sits behind it for bidirectional void filling!
-      var predHorizonMs = (fgEnabled && !fgInterp) ? (rawPredHorizonMs * 0.5) : rawPredHorizonMs;
+      // With Frame Warp ON + Extrapolation FG, predict 1/2 the jump before live Frame Warp corrects it.
+      // With Frame Warp OFF or Interpolation FG, use the full prediction horizon so Extrapolation is never penalized.
+      var predHorizonMs = (fgEnabled && !fgInterp && config.frameWarp !== false) ? (rawPredHorizonMs * 0.5) : rawPredHorizonMs;
       var useMotionVectors = config.motionVectors !== false;
       var liveClock = sceneBundle.getTargetClock ? sceneBundle.getTargetClock() : 0;
       var liveObjectClock = sceneBundle.getObjectClock ? sceneBundle.getObjectClock() : 0;
@@ -1663,6 +1669,8 @@
           if (pureExtrapFgFrame) {
             activeInpaintCam = fgExtrapCamera;
             activeInpaintVp = fgExtrapViewProj;
+            fgHeldActive = true;
+            fgHeldTargetClock = fgCurSlot.effectiveTargetClock + fgExtrapSec;
           }
           if (needsUnpredWarp) {
             runFrameWarp(
@@ -1740,6 +1748,17 @@
       compositeMat.uniforms.uLeftMode.value = activeModes.left;
       compositeMat.uniforms.uRightMode.value = activeModes.right;
       compositeMat.uniforms.uDepthUsePred.value = config.predictiveInput ? 1 : 0;
+      if (config.latencyDot) {
+        getLiveLatencyOffsetNdc(config, latDotNdcTmp);
+        compositeMat.uniforms.uShowLatencyDot.value = 1.0;
+        compositeMat.uniforms.uLatencyDotPos.value.set(
+          (0.5 + latDotNdcTmp.x * 0.5) * renderW,
+          (0.5 + latDotNdcTmp.y * 0.5) * renderH
+        );
+        compositeMat.uniforms.uDpr.value = currentDpr;
+      } else {
+        compositeMat.uniforms.uShowLatencyDot.value = 0.0;
+      }
 
       if (config.antialias !== false) {
         renderer.setRenderTarget(targets.aaComposite);

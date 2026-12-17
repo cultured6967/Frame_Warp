@@ -32,6 +32,7 @@
       angAccelPitch: 0,
 
       autoSweep: true,
+      sweepMode: 'sweep', // 'sweep' (Figure-8) | 'circle' (Constant-speed room orbit)
       sweepTime: 0.45,
       sweepSpeed: 1.0,
       predictionFiltering: true,
@@ -351,26 +352,44 @@
       state.prevPitch = state.pitch;
 
       if (state.autoSweep) {
-        state.sweepTime += safeDt * 1.15 * state.sweepSpeed;
-        var phase = state.sweepTime;
+        var targetX, targetY, targetZ, targetYaw, targetPitch;
+        if (state.sweepMode === 'circle') {
+          // Constant-speed 360-degree circular orbit around the room (clears all walls & pillars)
+          state.sweepTime += safeDt * 0.48 * state.sweepSpeed;
+          var angle = state.sweepTime;
+          var orbitR = 10.5;
+          targetX = orbitR * Math.sin(angle);
+          targetY = 2.25;
+          targetZ = -2.0 + orbitR * Math.cos(angle);
 
-        // Smooth sinusoidal parallax strafe + subtle orbit arc + gentle yaw pan
-        // Generates strong foreground-over-background disocclusion AND viewport edge motion
-        var targetX = 2.75 * Math.sin(phase);
-        var targetY = 2.15 + 0.28 * Math.sin(phase * 2.0);
-        var targetZ = 7.45 + 0.55 * Math.cos(phase * 2.0);
+          var cdx = 0.0 - targetX;
+          var cdy = 2.25 - targetY;
+          var cdz = -2.0 - targetZ;
+          var cHoriz = Math.sqrt(cdx * cdx + cdz * cdz);
+          targetYaw = Math.atan2(-cdx, -cdz);
+          targetPitch = clamp(Math.atan2(cdy, cHoriz), -1.2, 1.2);
+        } else {
+          state.sweepTime += safeDt * 1.15 * state.sweepSpeed;
+          var phase = state.sweepTime;
 
-        // Smoothly aim toward the central sculpture while adding slight pan
-        var lookTargetX = 0.0;
-        var lookTargetY = 2.15;
-        var lookTargetZ = -3.8;
-        var dx = lookTargetX - targetX;
-        var dy = lookTargetY - targetY;
-        var dz = lookTargetZ - targetZ;
-        var horizDist = Math.sqrt(dx * dx + dz * dz);
+          // Smooth sinusoidal figure-8 parallax strafe + subtle orbit arc + gentle yaw pan
+          // Generates strong foreground-over-background disocclusion AND viewport edge motion
+          targetX = 2.75 * Math.sin(phase);
+          targetY = 2.15 + 0.28 * Math.sin(phase * 2.0);
+          targetZ = 7.45 + 0.55 * Math.cos(phase * 2.0);
 
-        var targetYaw = Math.atan2(-dx, -dz) + 0.14 * Math.cos(phase);
-        var targetPitch = clamp(Math.atan2(dy, horizDist), -1.2, 1.2);
+          // Smoothly aim toward the central sculpture while adding slight pan
+          var lookTargetX = 0.0;
+          var lookTargetY = 2.15;
+          var lookTargetZ = -3.8;
+          var dx = lookTargetX - targetX;
+          var dy = lookTargetY - targetY;
+          var dz = lookTargetZ - targetZ;
+          var horizDist = Math.sqrt(dx * dx + dz * dz);
+
+          targetYaw = Math.atan2(-dx, -dz) + 0.14 * Math.cos(phase);
+          targetPitch = clamp(Math.atan2(dy, horizDist), -1.2, 1.2);
+        }
 
         // Smooth blend on first frames after toggling auto-sweep back on
         var blend = 1.0 - Math.exp(-safeDt * 10.0);
@@ -634,8 +653,18 @@
       setAutoSweep: function (enabled) {
         state.autoSweep = !!enabled;
       },
+      setSweepMode: function (mode) {
+        var next = (mode === 'circle') ? 'circle' : 'sweep';
+        if (next !== state.sweepMode) {
+          state.sweepMode = next;
+          // Start circle orbit smoothly from the front (+Z) side of the room
+          if (next === 'circle') {
+            state.sweepTime = Math.atan2(state.pos.x, state.pos.z + 2.0);
+          }
+        }
+      },
       setSweepSpeed: function (speed) {
-        state.sweepSpeed = clamp(speed, 0.25, 2.5);
+        state.sweepSpeed = clamp(speed, 0.25, 3.0);
       }
     };
   }

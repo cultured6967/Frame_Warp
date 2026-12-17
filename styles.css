@@ -1072,38 +1072,3 @@ input[type="range"]::-moz-range-thumb {
     width: 270px;
   }
 }
-
-/* Live Input Latency Dot Overlay */
-#latency-overlay {
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100vh;
-  pointer-events: none;
-  z-index: 9;
-}
-
-#latency-overlay.hidden {
-  display: none;
-}
-
-#lat-tether {
-  stroke: rgba(255, 26, 36, 0.95);
-  stroke-width: 2.6;
-  stroke-dasharray: 5 3;
-  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.95));
-}
-
-#lat-ring {
-  fill: none;
-  stroke: #ffffff;
-  stroke-width: 2.2;
-  filter: drop-shadow(0 0 2.5px rgba(0, 0, 0, 0.95));
-}
-
-#lat-dot {
-  fill: #ff1a24;
-  stroke: #000000;
-  stroke-width: 2;
-  filter: drop-shadow(0 0 6px rgba(255, 26, 36, 0.95));
-}

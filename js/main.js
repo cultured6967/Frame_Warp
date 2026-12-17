@@ -117,6 +117,8 @@
       warpQuality: 'high', // 'fast' | 'high' | 'ultra'
       antialias: true,
       ssr: false,
+      sweepMode: 'sweep', // 'sweep' | 'circle'
+      sweepSpeed: 1.0,
       movingTargets: true,
       targetScale: 1.0,
       targetSpeed: 1.0,
@@ -205,6 +207,10 @@
     var elToggleDesync = document.getElementById('toggle-desync');
     var elDescDesync = document.getElementById('desc-desync');
     var elToggleAutoSweep = document.getElementById('toggle-autosweep');
+    var elDescAutoSweep = document.getElementById('desc-autosweep');
+    var elSliderSweepSpeed = document.getElementById('slider-sweep-speed');
+    var elLabelSweepSpeed = document.getElementById('label-sweep-speed');
+    var sweepModeButtons = document.querySelectorAll('[data-sweep-mode]');
     var elToggleTargets = document.getElementById('toggle-targets');
     var elSliderTargetScale = document.getElementById('slider-target-scale');
     var elLabelTargetScale = document.getElementById('label-target-scale');
@@ -217,11 +223,6 @@
     var elDescRotatingObj = document.getElementById('desc-rotating-obj');
     var elToggleCrosshair = document.getElementById('toggle-crosshair');
     var elToggleLatencyDot = document.getElementById('toggle-latency-dot');
-    var elLatencyOverlay = document.getElementById('latency-overlay');
-    var elLatTether = document.getElementById('lat-tether');
-    var elLatRing = document.getElementById('lat-ring');
-    var elLatDot = document.getElementById('lat-dot');
-    var latOffsetNdc = { x: 0, y: 0 };
     var elToggleWeapon = document.getElementById('toggle-weapon');
     var elBtnPointerLock = document.getElementById('btn-pointer-lock');
     var elBtnResetCam = document.getElementById('btn-reset-cam');
@@ -451,7 +452,7 @@
       elSliderHorizon.value = String(hRounded);
       elLabelHorizon.textContent = formatMs(hRounded) + ' ms';
       var modelTag = config.predictionModel === 'acceleration' ? '2nd-Order' : '1st-Order';
-      var isHalfJump = config.frameGen && config.frameGenMode !== 'interpolate';
+      var isHalfJump = config.frameWarp && config.frameGen && config.frameGenMode !== 'interpolate';
       var effH = isHalfJump ? (hRounded * 0.5) : hRounded;
       elDescPredictive.textContent = config.predictiveInput
         ? 'ON · +' + formatMs(effH) + ' ms (' + modelTag + (isHalfJump ? ', ½-jump' : '') + ')'
@@ -569,9 +570,8 @@
       if (!config.crosshair) {
         elCrosshair.classList.remove('on-target');
       }
-      if (elToggleLatencyDot && elLatencyOverlay) {
+      if (elToggleLatencyDot) {
         elToggleLatencyDot.checked = config.latencyDot;
-        elLatencyOverlay.classList.toggle('hidden', !config.latencyDot);
       }
     }
 
@@ -821,6 +821,7 @@
     elToggleFrameWarp.addEventListener('change', function () {
       config.frameWarp = this.checked;
       syncFrameWarpUI();
+      syncPredictiveUI();
     });
 
     elToggleFrameGen.addEventListener('change', function () {
@@ -1040,10 +1041,52 @@
       });
     }
 
+    function syncAutoSweepUI() {
+      for (var sm = 0; sm < sweepModeButtons.length; sm++) {
+        var btn = sweepModeButtons[sm];
+        btn.classList.toggle('active', btn.getAttribute('data-sweep-mode') === config.sweepMode);
+      }
+      if (elSliderSweepSpeed && elLabelSweepSpeed) {
+        elSliderSweepSpeed.value = String(config.sweepSpeed);
+        elLabelSweepSpeed.textContent = config.sweepSpeed.toFixed(2).replace(/0$/, '') + '\u00d7';
+      }
+      if (elDescAutoSweep) {
+        elDescAutoSweep.textContent = config.sweepMode === 'circle'
+          ? 'Constant-speed 360\u00b0 room orbit'
+          : 'Figure-8 parallax pan & orbit';
+      }
+    }
+
     elToggleAutoSweep.addEventListener('change', function () {
       cameraController.setAutoSweep(this.checked);
       updateCameraStatusPill(this.checked, cameraController.state.fpsMode);
     });
+
+    for (var smb = 0; smb < sweepModeButtons.length; smb++) {
+      sweepModeButtons[smb].addEventListener('click', function () {
+        config.sweepMode = this.getAttribute('data-sweep-mode');
+        cameraController.setSweepMode(config.sweepMode);
+        if (!cameraController.state.autoSweep) {
+          cameraController.setAutoSweep(true);
+          elToggleAutoSweep.checked = true;
+          updateCameraStatusPill(true, cameraController.state.fpsMode);
+        }
+        syncAutoSweepUI();
+      });
+    }
+
+    if (elSliderSweepSpeed) {
+      elSliderSweepSpeed.addEventListener('input', function () {
+        config.sweepSpeed = parseFloat(this.value) || 1.0;
+        cameraController.setSweepSpeed(config.sweepSpeed);
+        if (!cameraController.state.autoSweep) {
+          cameraController.setAutoSweep(true);
+          elToggleAutoSweep.checked = true;
+          updateCameraStatusPill(true, cameraController.state.fpsMode);
+        }
+        syncAutoSweepUI();
+      });
+    }
 
     elToggleTargets.addEventListener('change', function () {
       config.movingTargets = this.checked;
@@ -1240,6 +1283,7 @@
     syncInpaintingUI();
     syncWarpQualityUI();
     syncAntialiasUI();
+    syncAutoSweepUI();
     syncTargetsUI();
     syncCrosshairUI();
     syncWeaponUI();
@@ -1253,15 +1297,15 @@
     var lastHudUpdateMs = 0;
 
     function updateTelemetryHUD(nowMs) {
-      var t = pipeline.telemetry;
-
-      // Pulse Base Render indicator dot smoothly every frame
-      var pulseScale = 1.0 + t.baseCapturePulse * 0.45;
-      elBaseDot.style.transform = 'scale(' + pulseScale.toFixed(2) + ')';
-      elBaseDot.style.boxShadow = '0 0 ' + Math.round(6 + t.baseCapturePulse * 12) + 'px rgba(255, 190, 59, ' + (0.45 + t.baseCapturePulse * 0.55).toFixed(2) + ')';
-
       if (nowMs - lastHudUpdateMs < 90) return;
       lastHudUpdateMs = nowMs;
+
+      var t = pipeline.telemetry;
+
+      // Pulse Base Render indicator dot via compositor-only transform/opacity (no 60Hz box-shadow repaint)
+      var pulseScale = 1.0 + t.baseCapturePulse * 0.35;
+      elBaseDot.style.transform = 'scale(' + pulseScale.toFixed(2) + ')';
+      elBaseDot.style.opacity = (0.65 + t.baseCapturePulse * 0.35).toFixed(2);
 
       // Keep Base Render FPS slider max & synced Prediction Horizon updated as Display Hz stabilizes
       if (t.detectedDisplayHz && t.detectedDisplayHz !== lastKnownDisplayHz) {
@@ -1314,8 +1358,13 @@
         elValLatencySub.textContent = 'pred (base ' + baseLatStr + ')';
         elValLatencySub.classList.remove('hidden');
       } else if (config.frameGen && config.frameGenMode !== 'interpolate') {
-        elValLatency.textContent = (warpMs < 10 ? warpMs.toFixed(2) : warpMs.toFixed(1)) + ' ms';
-        elValLatencySub.textContent = 'extrap (base ' + baseLatStr + ')';
+        if (config.frameWarp && !t.warpAutoDisengaged) {
+          elValLatency.textContent = (warpMs < 10 ? warpMs.toFixed(2) : warpMs.toFixed(1)) + ' ms';
+          elValLatencySub.textContent = 'extrap (base ' + baseLatStr + ')';
+        } else {
+          elValLatency.textContent = formatMs(t.simulatedLatencyMs + warpMs) + ' ms';
+          elValLatencySub.textContent = 'extrap (no warp)';
+        }
         elValLatencySub.classList.remove('hidden');
       } else if (config.frameWarp && !t.warpAutoDisengaged) {
         elValLatency.textContent = (warpMs < 10 ? warpMs.toFixed(2) : warpMs.toFixed(1)) + ' ms';
@@ -1394,21 +1443,6 @@
         elCrosshair.classList.toggle('on-target', onTarget);
       } else {
         elCrosshair.classList.remove('on-target');
-      }
-      if (config.latencyDot && elLatencyOverlay && pipeline.getLiveLatencyOffsetNdc) {
-        pipeline.getLiveLatencyOffsetNdc(config, latOffsetNdc);
-        var cx = window.innerWidth * 0.5;
-        var cy = window.innerHeight * 0.5;
-        var dx = cx + latOffsetNdc.x * cx;
-        var dy = cy - latOffsetNdc.y * cy;
-        elLatTether.setAttribute('x1', cx.toFixed(1));
-        elLatTether.setAttribute('y1', cy.toFixed(1));
-        elLatTether.setAttribute('x2', dx.toFixed(1));
-        elLatTether.setAttribute('y2', dy.toFixed(1));
-        elLatRing.setAttribute('cx', dx.toFixed(1));
-        elLatRing.setAttribute('cy', dy.toFixed(1));
-        elLatDot.setAttribute('cx', dx.toFixed(1));
-        elLatDot.setAttribute('cy', dy.toFixed(1));
       }
       updateTelemetryHUD(nowMs);
     }
