@@ -404,8 +404,17 @@
           moveDir.normalize().multiplyScalar(speed);
         }
 
-        // Crisp direct WASD movement (stops immediately on key release without drift)
-        moveVelocity.copy(moveDir);
+        // Snappy tactical-FPS acceleration (~90 ms ramp) and crisp ground friction (~75 ms stop)
+        if (moveDir.lengthSq() > 0.0001) {
+          var accelBlend = 1.0 - Math.exp(-safeDt * 24.0);
+          moveVelocity.lerp(moveDir, accelBlend);
+        } else {
+          var decelBlend = 1.0 - Math.exp(-safeDt * 30.0);
+          moveVelocity.lerp(moveDir, decelBlend);
+          if (moveVelocity.lengthSq() < 0.0004) {
+            moveVelocity.set(0, 0, 0);
+          }
+        }
         state.pos.addScaledVector(moveVelocity, safeDt);
         clampToBounds(state.pos);
       }
