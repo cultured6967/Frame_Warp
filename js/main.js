@@ -90,7 +90,7 @@
     var config = {
       frameWarp: true,
       frameGen: false,
-      frameGenMode: 'extrapolate', // 'extrapolate' | 'interpolate'
+      frameGenMode: 'interpolate', // 'extrapolate' | 'interpolate'
       frameGenMult: 2,
       autoDisengageWarp: false,
       edgeVoidTolerancePct: 25,
@@ -106,7 +106,7 @@
       predictionHorizonMs: 83.7,
       predictionModel: 'velocity', // 'velocity' | 'acceleration'
       predictionFiltering: true,
-      doubleInputSampling: false,
+      inputSampleMode: '1', // '1' | '2' | '4' | 'raw'
       matchLatency: true,
       inpainting: false,
       inpaintSharpness: 1.0, // 0.0 (Smooth) .. 1.0 (Sharp Clone)
@@ -114,6 +114,7 @@
       inpaintDitherBandPx: 28,
       inpaintCloneMode: 'lastframe', // 'translate' | 'mirror' | 'lastframe'
       overscanPct: 0, // 0..50% Base Render FOV overscan margin
+      fovDeg: 68, // 50..110 vertical FOV degrees
       warpQuality: 'high', // 'fast' | 'high' | 'ultra'
       antialias: true,
       ssr: false,
@@ -187,8 +188,8 @@
     var elCheckMatch = document.getElementById('check-match-latency');
     var elTogglePredFilter = document.getElementById('toggle-pred-filter');
     var elDescPredFilter = document.getElementById('desc-pred-filter');
-    var elToggleDoubleSample = document.getElementById('toggle-double-sample');
-    var elDescDoubleSample = document.getElementById('desc-double-sample');
+    var inputRateButtons = document.querySelectorAll('[data-input-rate]');
+    var elDescInputRate = document.getElementById('desc-input-rate');
 
     var elToggleInpainting = document.getElementById('toggle-inpainting');
     var elDescInpainting = document.getElementById('desc-inpainting');
@@ -200,6 +201,8 @@
     var elLabelDitherBand = document.getElementById('label-dither-band');
     var elSliderOverscan = document.getElementById('slider-overscan');
     var elLabelOverscan = document.getElementById('label-overscan');
+    var elSliderFov = document.getElementById('slider-fov');
+    var elLabelFov = document.getElementById('label-fov');
     var elToggleAntialias = document.getElementById('toggle-antialias');
     var elDescAntialias = document.getElementById('desc-antialias');
     var elToggleSsr = document.getElementById('toggle-ssr');
@@ -378,7 +381,22 @@
       onFpsModeChange: function (active) {
         updateCameraStatusPill(cameraController.state.autoSweep, active);
       },
-      onShoot: handleShoot
+      onShoot: handleShoot,
+      onToggleWarp: function () {
+        config.frameWarp = !config.frameWarp;
+        syncFrameWarpUI();
+        syncPredictiveUI();
+      },
+      onToggleInpainting: function () {
+        config.inpainting = !config.inpainting;
+        syncInpaintingUI();
+      },
+      onToggleFrameGen: function () {
+        config.frameGen = !config.frameGen;
+        syncFrameWarpUI();
+        syncPredictiveUI();
+        pipeline.forceBaseCapture();
+      }
     });
 
     var pipeline = FW.createReprojectionPipeline(renderer, sceneBundle, cameraController);
@@ -451,7 +469,9 @@
       var hRounded = Math.round(config.predictionHorizonMs * 10) / 10;
       elSliderHorizon.value = String(hRounded);
       elLabelHorizon.textContent = formatMs(hRounded) + ' ms';
-      var modelTag = config.predictionModel === 'acceleration' ? '2nd-Order' : '1st-Order';
+      var modelTag = config.predictionModel === 'damped'
+        ? '3-Pt Damped'
+        : (config.predictionModel === 'acceleration' ? '2nd-Order' : '1st-Order');
       var isHalfJump = config.frameWarp && config.frameGen && config.frameGenMode !== 'interpolate';
       var effH = isHalfJump ? (hRounded * 0.5) : hRounded;
       elDescPredictive.textContent = config.predictiveInput
@@ -471,20 +491,36 @@
       elDescPredFilter.textContent = config.predictionFiltering
         ? 'ON · EMA smoothing for prediction'
         : 'OFF · Raw unfiltered velocity/accel';
-      elToggleDoubleSample.checked = config.doubleInputSampling;
+      for (var ir = 0; ir < inputRateButtons.length; ir++) {
+        var rBtn = inputRateButtons[ir];
+        rBtn.classList.toggle('active', rBtn.getAttribute('data-input-rate') === config.inputSampleMode);
+      }
       var hzNow = Math.round(pipeline.telemetry.detectedDisplayHz || 60);
-      elDescDoubleSample.textContent = config.doubleInputSampling
-        ? 'ON · ' + (hzNow * 2) + ' Hz (2× Display Hz) sampling'
-        : 'OFF · ' + hzNow + ' Hz (1× Display Hz) sampling';
+      if (elDescInputRate) {
+        if (config.inputSampleMode === 'raw') {
+          var rawPollHz = Math.min(250, hzNow * 4);
+          elDescInputRate.textContent = cameraController.supportsRawPointer
+            ? 'Raw mouse packets (pointerrawupdate) + ' + rawPollHz + ' Hz poll'
+            : 'Coalesced mouse packets + ' + rawPollHz + ' Hz poll';
+        } else if (config.inputSampleMode === '4') {
+          elDescInputRate.textContent = Math.min(250, hzNow * 4) + ' Hz (4× poll, 250 Hz browser timer max)';
+        } else if (config.inputSampleMode === '2') {
+          elDescInputRate.textContent = Math.min(250, hzNow * 2) + ' Hz (2× Display Hz) sampling';
+        } else {
+          elDescInputRate.textContent = hzNow + ' Hz (1× Display Hz) sampling';
+        }
+      }
     }
 
     var highRateSampleTimer = null;
     var highRateIntervalMs = 0;
 
     function syncInputSamplingTimer() {
-      var hzNow = Math.max(20, Math.round(pipeline.telemetry.detectedDisplayHz || 60));
-      var targetMs = Math.max(4, Math.round(500 / hzNow));
-      if (!config.doubleInputSampling) {
+      var mode = config.inputSampleMode || '1';
+      if (cameraController.setRawMouseInput) {
+        cameraController.setRawMouseInput(mode === 'raw');
+      }
+      if (mode === '1') {
         if (highRateSampleTimer !== null) {
           clearInterval(highRateSampleTimer);
           highRateSampleTimer = null;
@@ -492,6 +528,9 @@
         }
         return;
       }
+      var hzNow = Math.max(20, Math.round(pipeline.telemetry.detectedDisplayHz || 60));
+      var mult = (mode === '2') ? 2 : 4;
+      var targetMs = Math.max(4, Math.round(1000 / (hzNow * mult)));
       if (highRateSampleTimer !== null && highRateIntervalMs === targetMs) return;
       if (highRateSampleTimer !== null) clearInterval(highRateSampleTimer);
       highRateIntervalMs = targetMs;
@@ -588,6 +627,10 @@
       elLabelOverscan.textContent = config.overscanPct > 0
         ? '+' + config.overscanPct + '%'
         : '0% (Off)';
+      if (elSliderFov && elLabelFov) {
+        elSliderFov.value = String(config.fovDeg);
+        elLabelFov.textContent = config.fovDeg + '\u00b0';
+      }
     }
 
     function syncAntialiasUI() {
@@ -753,7 +796,7 @@
       config.matchLatency = preset.matchLatency;
       config.predictionModel = preset.predictionModel;
       config.predictionFiltering = preset.predictionFiltering;
-      config.doubleInputSampling = preset.doubleInputSampling;
+      config.inputSampleMode = preset.inputSampleMode || '1';
       config.inpainting = preset.inpainting;
       config.inpaintSharpness = preset.inpaintSharpness;
       config.inpaintEdgeDither = preset.inpaintEdgeDither;
@@ -789,7 +832,7 @@
         matchLatency: true,
         predictionModel: 'velocity',
         predictionFiltering: true,
-        doubleInputSampling: false,
+        inputSampleMode: '1',
         inpainting: false,
         inpaintSharpness: 1.0,
         inpaintEdgeDither: true,
@@ -809,7 +852,7 @@
         matchLatency: true,
         predictionModel: 'velocity',
         predictionFiltering: true,
-        doubleInputSampling: false,
+        inputSampleMode: '1',
         inpainting: true,
         inpaintSharpness: 0.20,
         inpaintEdgeDither: true,
@@ -957,11 +1000,13 @@
       syncPredictiveUI();
     });
 
-    elToggleDoubleSample.addEventListener('change', function () {
-      config.doubleInputSampling = this.checked;
-      syncInputSamplingTimer();
-      syncPredictiveUI();
-    });
+    for (var irb = 0; irb < inputRateButtons.length; irb++) {
+      inputRateButtons[irb].addEventListener('click', function () {
+        config.inputSampleMode = this.getAttribute('data-input-rate') || '1';
+        syncInputSamplingTimer();
+        syncPredictiveUI();
+      });
+    }
 
     elToggleInpainting.addEventListener('change', function () {
       config.inpainting = this.checked;
@@ -1010,6 +1055,14 @@
       pipeline.setOverscan(config.overscanPct);
       syncWarpQualityUI();
     });
+
+    if (elSliderFov) {
+      elSliderFov.addEventListener('input', function () {
+        config.fovDeg = parseInt(this.value, 10);
+        pipeline.setFov(config.fovDeg);
+        syncWarpQualityUI();
+      });
+    }
 
     for (var qb = 0; qb < qualityButtons.length; qb++) {
       qualityButtons[qb].addEventListener('click', function () {
@@ -1245,7 +1298,10 @@
         syncPredictiveUI();
         pipeline.forceBaseCapture();
       } else if (e.code === 'KeyV') {
-        config.predictionModel = config.predictionModel === 'velocity' ? 'acceleration' : 'velocity';
+        config.predictionModel =
+          config.predictionModel === 'velocity'
+            ? 'acceleration'
+            : (config.predictionModel === 'acceleration' ? 'damped' : 'velocity');
         syncPredictiveUI();
         pipeline.forceBaseCapture();
       } else if (e.code === 'KeyI') {

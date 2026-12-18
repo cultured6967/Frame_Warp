@@ -181,8 +181,8 @@
 
             <div class="section-label compact-top">FG Mode</div>
             <div class="segmented two-col" role="group" aria-label="Frame Generation Mode">
-              <button type="button" class="seg-btn active" data-fg-mode="extrapolate" id="btn-fg-extrap">Extrapolation</button>
-              <button type="button" class="seg-btn" data-fg-mode="interpolate" id="btn-fg-interp">Interpolation</button>
+              <button type="button" class="seg-btn" data-fg-mode="extrapolate" id="btn-fg-extrap">Extrapolation</button>
+              <button type="button" class="seg-btn active" data-fg-mode="interpolate" id="btn-fg-interp">Interpolation</button>
             </div>
 
             <div class="slider-header compact">
@@ -326,9 +326,10 @@
             <input type="range" id="slider-horizon" min="0" max="300" step="0.1" value="83.7" />
 
             <div class="section-label compact-top">Prediction Model</div>
-            <div class="segmented two-col" role="group" aria-label="Prediction Model">
-              <button type="button" class="seg-btn active" data-pred-model="velocity" id="btn-pred-vel">Velocity (1st)</button>
-              <button type="button" class="seg-btn" data-pred-model="acceleration" id="btn-pred-accel">Vel + Accel (2nd)</button>
+            <div class="segmented" role="group" aria-label="Prediction Model">
+              <button type="button" class="seg-btn active" data-pred-model="velocity" id="btn-pred-vel">Vel (1st)</button>
+              <button type="button" class="seg-btn" data-pred-model="acceleration" id="btn-pred-accel">Accel (2nd)</button>
+              <button type="button" class="seg-btn" data-pred-model="damped" id="btn-pred-damped">3-Pt Damped</button>
             </div>
 
             <div class="toggle-row">
@@ -342,16 +343,14 @@
               </label>
             </div>
 
-            <div class="toggle-row">
-              <div class="toggle-meta">
-                <span class="toggle-name">2&times; Input Sampling</span>
-                <span class="toggle-desc" id="desc-double-sample">OFF &middot; 1&times; Display Hz pose sampling</span>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="toggle-double-sample" />
-                <span class="switch-track"></span>
-              </label>
+            <div class="section-label compact-top">Input Sampling</div>
+            <div class="segmented four-col" role="group" aria-label="Input Sampling Rate">
+              <button type="button" class="seg-btn active" data-input-rate="1" id="btn-rate-1x">1&times;</button>
+              <button type="button" class="seg-btn" data-input-rate="2" id="btn-rate-2x">2&times;</button>
+              <button type="button" class="seg-btn" data-input-rate="4" id="btn-rate-4x">4&times;</button>
+              <button type="button" class="seg-btn" data-input-rate="raw" id="btn-rate-raw">Raw</button>
             </div>
+            <span class="toggle-desc" id="desc-input-rate">60 Hz (1&times; Display Hz) sampling</span>
           </div>
         </section>
 
@@ -413,6 +412,17 @@
               <span>0%</span>
               <span>25%</span>
               <span>50%</span>
+            </div>
+
+            <div class="slider-header compact">
+              <label for="slider-fov">Field of View (FOV)</label>
+              <span class="slider-val" id="label-fov">68&deg;</span>
+            </div>
+            <input type="range" id="slider-fov" min="50" max="110" step="1" value="68" />
+            <div class="slider-ticks">
+              <span>50&deg;</span>
+              <span>80&deg;</span>
+              <span>110&deg;</span>
             </div>
 
             <div class="section-label compact-top">Warp Mesh Quality</div>
@@ -620,9 +630,9 @@
 
   <script src="vendor/three.min.js"></script>
   <script src="js/shaders.js?v=16"></script>
-  <script src="js/scene.js?v=2"></script>
-  <script src="js/cameraController.js?v=12"></script>
-  <script src="js/pipeline.js?v=22"></script>
-  <script src="js/main.js?v=27"></script>
+  <script src="js/scene.js?v=3"></script>
+  <script src="js/cameraController.js?v=17"></script>
+  <script src="js/pipeline.js?v=23"></script>
+  <script src="js/main.js?v=31"></script>
 </body>
 </html>

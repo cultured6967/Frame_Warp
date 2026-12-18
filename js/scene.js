@@ -1615,6 +1615,13 @@
         if (model === 'acceleration') {
           inst.group.position.addScaledVector(obsAccel, 0.5 * h * h);
           inst.velocity.addScaledVector(obsAccel, h);
+        } else if (model === 'damped') {
+          var hDamp = (h > 0.0001) ? ((1.0 - Math.exp(-2.6 * h)) / 2.6) : 0;
+          var dotVA = obsV0.dot(obsAccel);
+          var decelPull = (dotVA < 0) ? 0.72 : 1.0;
+          var hEff = hDamp * decelPull;
+          inst.group.position.copy(obsP0).addScaledVector(obsV0, hEff).addScaledVector(obsAccel, 0.35 * hEff * hEff);
+          inst.velocity.copy(obsV0).addScaledVector(obsAccel, 0.5 * hEff);
         }
 
         if (Math.abs(sampleMeta.spinOmega) > 0.01) {

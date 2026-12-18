@@ -165,7 +165,7 @@
 
     function computeBaseFov(scale) {
       var halfRad = (FOV * 0.5) * (Math.PI / 180.0);
-      return (2.0 * Math.atan(Math.tan(halfRad) * scale)) * (180.0 / Math.PI);
+      return Math.min(155.0, (2.0 * Math.atan(Math.tan(halfRad) * scale)) * (180.0 / Math.PI));
     }
 
     function computeBaseDimensions(w, h, scale) {
@@ -359,6 +359,21 @@
       activeOverscanPct = clamped;
       overscanScale = 1.0 + activeOverscanPct * 0.01;
       allocateBaseTargets();
+      forceBaseCapture();
+    }
+
+    function setFov(deg) {
+      var clamped = Math.max(50, Math.min(110, Math.round(deg || 68)));
+      if (clamped === FOV) return;
+      FOV = clamped;
+      displayCamera.fov = FOV;
+      displayCamera.updateProjectionMatrix();
+      rawAimCamera.fov = FOV;
+      rawAimCamera.updateProjectionMatrix();
+      fgExtrapCamera.fov = FOV;
+      fgExtrapCamera.updateProjectionMatrix();
+      baseCamera.fov = computeBaseFov(overscanScale);
+      baseCamera.updateProjectionMatrix();
       forceBaseCapture();
     }
 
@@ -1909,6 +1924,7 @@
       forceBaseCapture: forceBaseCapture,
       setWarpQuality: setWarpQuality,
       setOverscan: setOverscan,
+      setFov: setFov,
       getAimCamera: getAimCamera,
       applyDisplayedTargetsForAim: applyDisplayedTargetsForAim,
       getLiveLatencyOffsetNdc: getLiveLatencyOffsetNdc,

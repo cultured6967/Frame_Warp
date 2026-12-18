@@ -36,6 +36,7 @@
       sweepTime: 0.45,
       sweepSpeed: 1.0,
       predictionFiltering: true,
+      rawMouseInput: false,
 
       fpsMode: false,
       isPointerLocked: false,
@@ -55,6 +56,157 @@
     var instLinVel = new THREE.Vector3();
     var prevLinVel = new THREE.Vector3();
     var instLinAccel = new THREE.Vector3();
+
+    // Standard Gamepad API state (edge-triggered buttons + zero-overhead poll)
+    var gpPrevShoot = false;
+    var gpPrevReset = false;
+    var gpPrevWarp = false;
+    var gpPrevFlick = false;
+    var gpPrevFps = false;
+    var gpPrevInpaint = false;
+    var gpPrevFg = false;
+    var flickActive = false;
+    var flickElapsed = 0;
+    var flickDuration = 0.14;
+    var flickPrevFrac = 0;
+    var gpState = {
+      active: false,
+      moveX: 0,
+      moveZ: 0,
+      moveY: 0,
+      lookX: 0,
+      lookY: 0,
+      sprint: false
+    };
+
+    function applyRadialDeadzone(rawX, rawY, dz, curveExp) {
+      var mag = Math.sqrt(rawX * rawX + rawY * rawY);
+      if (mag <= dz) return { x: 0, y: 0 };
+      var norm = Math.min(1.0, (mag - dz) / (1.0 - dz));
+      var curved = (curveExp && curveExp !== 1.0) ? Math.pow(norm, curveExp) : norm;
+      var scale = curved / mag;
+      return { x: rawX * scale, y: rawY * scale };
+    }
+
+    function pollGamepad() {
+      gpState.active = false;
+      gpState.moveX = 0;
+      gpState.moveZ = 0;
+      gpState.moveY = 0;
+      gpState.lookX = 0;
+      gpState.lookY = 0;
+      gpState.sprint = false;
+
+      if (!navigator.getGamepads) return;
+      var pads = navigator.getGamepads();
+      if (!pads) return;
+
+      var pad = null;
+      for (var i = 0; i < pads.length; i++) {
+        if (pads[i] && pads[i].connected) {
+          pad = pads[i];
+          break;
+        }
+      }
+      if (!pad) {
+        gpPrevShoot = false;
+        gpPrevReset = false;
+        gpPrevWarp = false;
+        gpPrevFlick = false;
+        gpPrevFps = false;
+        gpPrevInpaint = false;
+        gpPrevFg = false;
+        return;
+      }
+
+      gpState.active = true;
+      var axes = pad.axes || [];
+      var btns = pad.buttons || [];
+      var btnPressed = function (idx) {
+        var b = btns[idx];
+        return !!(b && (b.pressed || b.value > 0.35));
+      };
+
+      var ls = applyRadialDeadzone(axes[0] || 0, axes[1] || 0, 0.13, 1.15);
+      var rs = applyRadialDeadzone(axes[2] || 0, axes[3] || 0, 0.12, 1.45);
+
+      gpState.moveX = ls.x;
+      gpState.moveZ = -ls.y; // stick up (-1) -> forward (+1)
+      gpState.lookX = rs.x;
+      gpState.lookY = rs.y;
+      gpState.sprint = btnPressed(6); // LT/L2 -> Sprint
+      if (btnPressed(0)) gpState.moveY += 1; // A / Cross -> Up
+      if (btnPressed(1)) gpState.moveY -= 1; // B / Circle -> Down
+
+      // Any deliberate stick or vertical input disables Auto-Sweep
+      if (
+        Math.abs(gpState.moveX) > 0.01 ||
+        Math.abs(gpState.moveZ) > 0.01 ||
+        Math.abs(gpState.lookX) > 0.01 ||
+        Math.abs(gpState.lookY) > 0.01 ||
+        gpState.moveY !== 0
+      ) {
+        if (state.autoSweep) {
+          state.autoSweep = false;
+          if (callbacks.onAutoSweepChange) callbacks.onAutoSweepChange(false);
+        }
+      }
+
+      // Edge-triggered RT/R2 (7) or RB/R1 (5) -> Shoot
+      var shootDown = btnPressed(7) || btnPressed(5);
+      if (shootDown && !gpPrevShoot && callbacks.onShoot) {
+        callbacks.onShoot();
+      }
+      gpPrevShoot = shootDown;
+
+      // Edge-triggered Start/Options (9) -> Reset View
+      var resetDown = btnPressed(9);
+      if (resetDown && !gpPrevReset) {
+        resetCamera();
+      }
+      gpPrevReset = resetDown;
+
+      // Edge-triggered Y/Triangle (3) -> Toggle Frame Warp
+      var warpDown = btnPressed(3);
+      if (warpDown && !gpPrevWarp && callbacks.onToggleWarp) {
+        callbacks.onToggleWarp();
+      }
+      gpPrevWarp = warpDown;
+
+      // Edge-triggered R3 (11) -> Quick 180-degree flick turn (~140 ms smooth-stepped whip)
+      var flickDown = btnPressed(11);
+      if (flickDown && !gpPrevFlick) {
+        if (state.autoSweep) {
+          state.autoSweep = false;
+          if (callbacks.onAutoSweepChange) callbacks.onAutoSweepChange(false);
+        }
+        flickActive = true;
+        flickElapsed = 0;
+        flickPrevFrac = 0;
+      }
+      gpPrevFlick = flickDown;
+
+      // Edge-triggered L3 (10) -> Toggle FPS Mode
+      var fpsDown = btnPressed(10);
+      if (fpsDown && !gpPrevFps) {
+        toggleFpsMode();
+      }
+      gpPrevFps = fpsDown;
+
+      // Edge-triggered X / Square (2) -> Toggle Heuristic Inpainting
+      var inpaintDown = btnPressed(2);
+      if (inpaintDown && !gpPrevInpaint && callbacks.onToggleInpainting) {
+        callbacks.onToggleInpainting();
+      }
+      gpPrevInpaint = inpaintDown;
+
+      // Edge-triggered L1 / LB (4) -> Toggle Frame Gen
+      var fgDown = btnPressed(4);
+      if (fgDown && !gpPrevFg && callbacks.onToggleFrameGen) {
+        callbacks.onToggleFrameGen();
+      }
+      gpPrevFg = fgDown;
+    }
 
     var MOUSE_SENSITIVITY_LOCK = 0.0022;
     var MOUSE_SENSITIVITY_DRAG = 0.0038;
@@ -151,11 +303,13 @@
       disableAutoSweepFromUser();
     }
 
-    function onMouseMove(e) {
+    var hasPointerRawUpdate = ('onpointerrawupdate' in window);
+
+    function processMouseEvent(e) {
       if (state.isPointerLocked) {
         disableAutoSweepFromUser();
         applyDragDelta(e.movementX || 0, e.movementY || 0, MOUSE_SENSITIVITY_LOCK);
-        return;
+        return true;
       }
       if (state.fpsMode) {
         // Seamless free-look fallback if pointer lock was not granted
@@ -164,21 +318,45 @@
           state.lastMouseX = e.clientX;
           state.lastMouseY = e.clientY;
           state.hasLastMouse = true;
-          return;
+          return false;
         }
         var fdx = e.clientX - state.lastMouseX;
         var fdy = e.clientY - state.lastMouseY;
         state.lastMouseX = e.clientX;
         state.lastMouseY = e.clientY;
         applyDragDelta(fdx, fdy, MOUSE_SENSITIVITY_LOCK * 1.25);
-        return;
+        return true;
       }
-      if (!state.isDragging) return;
+      if (!state.isDragging) return false;
       var dx = e.clientX - state.lastMouseX;
       var dy = e.clientY - state.lastMouseY;
       state.lastMouseX = e.clientX;
       state.lastMouseY = e.clientY;
       applyDragDelta(dx, dy, MOUSE_SENSITIVITY_DRAG);
+      return true;
+    }
+
+    function onMouseMove(e) {
+      // When Raw Mouse Packet mode is active, pointerrawupdate / pointermove handles all deltas
+      if (state.rawMouseInput) return;
+      processMouseEvent(e);
+    }
+
+    function onRawPointerEvent(e) {
+      if (!state.rawMouseInput) return;
+      if (e.pointerType && e.pointerType !== 'mouse') return;
+      var events = (e.getCoalescedEvents && e.getCoalescedEvents()) || null;
+      var moved = false;
+      if (events && events.length > 0) {
+        for (var i = 0; i < events.length; i++) {
+          if (processMouseEvent(events[i])) moved = true;
+        }
+      } else {
+        moved = processMouseEvent(e);
+      }
+      if (moved) {
+        update(0.002, performance.now());
+      }
     }
 
     function onMouseUp() {
@@ -287,6 +465,11 @@
     window.addEventListener('mousedown', onWindowMouseDown);
     window.addEventListener('auxclick', onAuxClick);
     window.addEventListener('mousemove', onMouseMove);
+    if (hasPointerRawUpdate) {
+      window.addEventListener('pointerrawupdate', onRawPointerEvent);
+    } else {
+      window.addEventListener('pointermove', onRawPointerEvent);
+    }
     window.addEventListener('mouseup', onMouseUp);
     domElement.addEventListener('touchstart', onTouchStart, { passive: true });
     window.addEventListener('touchmove', onTouchMove, { passive: true });
@@ -342,14 +525,17 @@
 
     function update(dt, nowMs) {
       var elapsedMs = lastStepMs > 0 ? (nowMs - lastStepMs) : (dt * 1000);
-      // Avoid tiny sub-1.5ms intervals when 2x high-rate sampling fires just before rAF
-      if (lastStepMs > 0 && elapsedMs < 1.5) return;
+      // Avoid tiny duplicate intervals; allow down to 0.8ms when Raw Mouse Packets are active
+      var minStepMs = state.rawMouseInput ? 0.8 : 1.5;
+      if (lastStepMs > 0 && elapsedMs < minStepMs) return;
       lastStepMs = nowMs;
-      var safeDt = clamp(elapsedMs * 0.001, 0.0015, 0.05);
+      var safeDt = clamp(elapsedMs * 0.001, minStepMs * 0.001, 0.05);
 
       state.prevPos.copy(state.pos);
       state.prevYaw = state.yaw;
       state.prevPitch = state.pitch;
+
+      pollGamepad();
 
       if (state.autoSweep) {
         var targetX, targetY, targetZ, targetYaw, targetPitch;
@@ -404,8 +590,27 @@
         state.yaw += yawDiff * blend;
         state.pitch += (targetPitch - state.pitch) * blend;
       } else {
-        // Manual WASD + QE + Arrow movement
-        var speed = (state.keys['ShiftLeft'] || state.keys['ShiftRight']) ? 7.8 : 4.2;
+        // Quick 180-degree R3 flick turn (smooth-stepped over 140 ms)
+        if (flickActive) {
+          flickElapsed += safeDt;
+          var tNorm = clamp(flickElapsed / flickDuration, 0, 1);
+          var smoothFrac = tNorm * tNorm * (3.0 - 2.0 * tNorm);
+          var deltaFrac = smoothFrac - flickPrevFrac;
+          flickPrevFrac = smoothFrac;
+          state.yaw -= Math.PI * deltaFrac;
+          if (tNorm >= 1.0) {
+            flickActive = false;
+          }
+        }
+
+        // Right-stick gamepad look (fast, smooth angular rate)
+        if (gpState.active && (gpState.lookX !== 0 || gpState.lookY !== 0)) {
+          state.yaw -= gpState.lookX * 3.4 * safeDt;
+          state.pitch = clamp(state.pitch - gpState.lookY * 2.4 * safeDt, -1.35, 1.35);
+        }
+
+        // Manual WASD + QE + Arrow + Gamepad Left-Stick movement
+        var speed = (state.keys['ShiftLeft'] || state.keys['ShiftRight'] || gpState.sprint) ? 7.8 : 4.2;
 
         // Horizontal forward and right basis from yaw
         forwardVec.set(-Math.sin(state.yaw), 0, -Math.cos(state.yaw));
@@ -419,8 +624,16 @@
         if (state.keys['KeyE'] || state.keys['Space']) moveDir.y += 1;
         if (state.keys['KeyQ'] || state.keys['KeyC']) moveDir.y -= 1;
 
-        if (moveDir.lengthSq() > 0.0001) {
+        var hasKeyMove = moveDir.lengthSq() > 0.0001;
+        if (hasKeyMove) {
           moveDir.normalize().multiplyScalar(speed);
+        } else if (gpState.active) {
+          moveDir.addScaledVector(forwardVec, gpState.moveZ);
+          moveDir.addScaledVector(rightVec, gpState.moveX);
+          moveDir.y += gpState.moveY;
+          var gpLen = moveDir.length();
+          if (gpLen > 1.0) moveDir.divideScalar(gpLen);
+          moveDir.multiplyScalar(speed);
         }
 
         // Snappy tactical-FPS acceleration (~90 ms ramp) and crisp ground friction (~75 ms stop)
@@ -529,6 +742,7 @@
       if (targetTime <= hist[0].time) {
         var first = hist[0];
         return {
+          time: first.time,
           pos: first.pos.clone(),
           yaw: first.yaw,
           pitch: first.pitch,
@@ -542,7 +756,9 @@
       }
       var lastIdx = hist.length - 1;
       if (targetTime >= hist[lastIdx].time) {
-        return getCurrentPose();
+        var curP = getCurrentPose();
+        curP.time = hist[lastIdx].time;
+        return curP;
       }
 
       // Find bracketing interval [i, i+1]
@@ -553,6 +769,7 @@
           var span = Math.max(0.0001, b.time - a.time);
           var t = clamp((targetTime - a.time) / span, 0, 1);
           return {
+            time: targetTime,
             pos: new THREE.Vector3().lerpVectors(a.pos, b.pos, t),
             yaw: a.yaw + (b.yaw - a.yaw) * t,
             pitch: a.pitch + (b.pitch - a.pitch) * t,
@@ -566,7 +783,9 @@
         }
       }
 
-      return getCurrentPose();
+      var fallbackP = getCurrentPose();
+      fallbackP.time = nowMs;
+      return fallbackP;
     }
 
     function extrapolate1D(pos, vel, acc, t, useAccel) {
@@ -586,8 +805,89 @@
       return pos + vel * t + 0.5 * acc * t * t;
     }
 
+    function sampleRawPoseAtTime(targetTimeMs) {
+      var hist = state.history;
+      if (hist.length === 0) return null;
+      if (targetTimeMs <= hist[0].time) return hist[0];
+      var lastIdx = hist.length - 1;
+      if (targetTimeMs >= hist[lastIdx].time) return hist[lastIdx];
+      for (var i = lastIdx - 1; i >= 0; i--) {
+        var a = hist[i];
+        var b = hist[i + 1];
+        if (targetTimeMs >= a.time && targetTimeMs <= b.time) {
+          var span = Math.max(0.0001, b.time - a.time);
+          var frac = clamp((targetTimeMs - a.time) / span, 0, 1);
+          return {
+            pos: new THREE.Vector3().lerpVectors(a.pos, b.pos, frac),
+            yaw: a.yaw + (b.yaw - a.yaw) * frac,
+            pitch: a.pitch + (b.pitch - a.pitch) * frac
+          };
+        }
+      }
+      return hist[lastIdx];
+    }
+
+    function fit3PtAxis(p0, p1, p2, dtSec, maxVel, maxAcc) {
+      var v1 = (p0 - p1) / dtSec;
+      var v2 = (p1 - p2) / dtSec;
+      var acc = clamp((v1 - v2) / dtSec, -maxAcc, maxAcc);
+      var vel = clamp(v1 + 0.5 * acc * dtSec, -maxVel, maxVel);
+      return { v: vel, a: acc };
+    }
+
+    function extrapolateDamped1D(pos, vel, acc, t) {
+      if (Math.abs(vel) < 0.015) return pos;
+      // Exponential VR horizon damping: stays tight at short horizons, attenuates long horizons to curb overshoot
+      var lambda = 2.6;
+      var tDamp = (t > 0.0001) ? ((1.0 - Math.exp(-lambda * t)) / lambda) : 0;
+      if (vel * acc < 0) {
+        // Deceleration detected: pull back horizon immediately and stop smoothly at tStop without reversing
+        var tStop = -vel / acc;
+        var decelRatio = clamp(Math.abs(acc) / (Math.abs(vel) * 8.0 + 1.0), 0.0, 0.75);
+        var tPull = tDamp * (1.0 - decelRatio * 0.45);
+        var tEff = tPull < tStop ? tPull : tStop;
+        return pos + vel * tEff + 0.5 * acc * tEff * tEff;
+      }
+      // Conservative damped quadratic term when accelerating/curving
+      var linDisp = vel * tDamp;
+      var accDisp = 0.35 * acc * tDamp * tDamp;
+      var maxAccDisp = Math.abs(linDisp) * 0.25;
+      accDisp = clamp(accDisp, -maxAccDisp, maxAccDisp);
+      return pos + linDisp + accDisp;
+    }
+
     function predictPose(historicalPose, horizonMs, model) {
       var t = Math.max(0, horizonMs) * 0.001;
+
+      if (model === 'damped' && typeof historicalPose.time === 'number' && state.history.length >= 3) {
+        var dtMs = 32;
+        var dtSec = dtMs * 0.001;
+        var s1 = sampleRawPoseAtTime(historicalPose.time - dtMs);
+        var s2 = sampleRawPoseAtTime(historicalPose.time - dtMs * 2);
+        if (s1 && s2) {
+          var fx = fit3PtAxis(historicalPose.pos.x, s1.pos.x, s2.pos.x, dtSec, 16.0, 32.0);
+          var fy = fit3PtAxis(historicalPose.pos.y, s1.pos.y, s2.pos.y, dtSec, 16.0, 32.0);
+          var fz = fit3PtAxis(historicalPose.pos.z, s1.pos.z, s2.pos.z, dtSec, 16.0, 32.0);
+          var fYaw = fit3PtAxis(historicalPose.yaw, s1.yaw, s2.yaw, dtSec, 7.5, 24.0);
+          var fPitch = fit3PtAxis(historicalPose.pitch, s1.pitch, s2.pitch, dtSec, 7.5, 24.0);
+
+          var dPos = new THREE.Vector3(
+            extrapolateDamped1D(historicalPose.pos.x, fx.v, fx.a, t),
+            extrapolateDamped1D(historicalPose.pos.y, fy.v, fy.a, t),
+            extrapolateDamped1D(historicalPose.pos.z, fz.v, fz.a, t)
+          );
+          clampToBounds(dPos);
+          return {
+            pos: dPos,
+            yaw: extrapolateDamped1D(historicalPose.yaw, fYaw.v, fYaw.a, t),
+            pitch: clamp(extrapolateDamped1D(historicalPose.pitch, fPitch.v, fPitch.a, t), -1.35, 1.35),
+            linVel: new THREE.Vector3(fx.v, fy.v, fz.v),
+            angVelYaw: fYaw.v,
+            angVelPitch: fPitch.v
+          };
+        }
+      }
+
       var useAccel = (model === 'acceleration' && !!historicalPose.linAccel);
       var ax = useAccel ? historicalPose.linAccel.x : 0;
       var ay = useAccel ? historicalPose.linAccel.y : 0;
@@ -650,6 +950,10 @@
       setPredictionFiltering: function (enabled) {
         state.predictionFiltering = !!enabled;
       },
+      setRawMouseInput: function (enabled) {
+        state.rawMouseInput = !!enabled;
+      },
+      supportsRawPointer: hasPointerRawUpdate,
       setAutoSweep: function (enabled) {
         state.autoSweep = !!enabled;
       },
